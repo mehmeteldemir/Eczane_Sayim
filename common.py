@@ -5,6 +5,7 @@ import re
 from flask import g, jsonify, request
 
 import db
+from repositories.user_repository import UserRepository
 from security import hash_token
 
 FMT = "%Y-%m-%d %H:%M:%S"
@@ -54,10 +55,7 @@ def login_required(*roles, allow_pending=False):
                 return err("Oturum gerekli", 401)
             token = auth[7:].strip()
             with db.get_conn() as conn:
-                row = conn.execute(
-                    "SELECT u.*, t.expires_at FROM tokens t "
-                    "JOIN users u ON u.id = t.user_id WHERE t.token = ?",
-                    (hash_token(token),)).fetchone()
+                row = UserRepository(conn).find_session_by_token_hash(hash_token(token))
                 if not row or row["expires_at"] < now_str() or not row["active"]:
                     return err("Oturum geçersiz veya süresi dolmuş", 401)
                 if row["must_change_password"] and not allow_pending:

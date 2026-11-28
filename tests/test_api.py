@@ -1859,7 +1859,7 @@ def test_session_zones_workflow_live_filter_and_rbac(env):
 
 # ------------------------------------------------------------------ 16. Dahili İTS Proxy & Entegrasyon
 def test_its_integrated_proxy_session_items_security_and_rbac(env, monkeypatch):
-    import api_its
+    import requests
 
     c = env["client"]
     at = env["admin_token"]
@@ -1920,7 +1920,7 @@ def test_its_integrated_proxy_session_items_security_and_rbac(env, monkeypatch):
             return FakeResp(200, {"notificationId": 77, "productList": [{"gtin": "08699546010011", "sn": "SER1", "uc": "00000"}]})
         return FakeResp(422, {"fc": "10209", "fm": "İş kuralı hatası"})
 
-    monkeypatch.setattr(api_its.requests, "post", fake_post)
+    monkeypatch.setattr(requests, "post", fake_post)
 
     tok_res = c.post(
         "/api/its/token",
@@ -1976,9 +1976,9 @@ def test_its_integrated_proxy_session_items_security_and_rbac(env, monkeypatch):
 
     # Ağ hatası -> 503
     def fail_post(*args, **kwargs):
-        raise api_its.requests.RequestException("bağlantı zaman aşımı")
+        raise requests.RequestException("bağlantı zaman aşımı")
 
-    monkeypatch.setattr(api_its.requests, "post", fail_post)
+    monkeypatch.setattr(requests, "post", fail_post)
     r_503 = c.post(
         "/api/its/notify",
         headers=_auth(at),
@@ -2701,8 +2701,7 @@ def test_step5_sse_events_integrity_and_scheduled_backup(env, monkeypatch):
 
 def test_senior_review_hardening_fixes(env, monkeypatch):
     import base64
-    import api_count
-    import api_its
+    import requests
     import events
 
     c = env["client"]
@@ -2718,7 +2717,7 @@ def test_senior_review_hardening_fixes(env, monkeypatch):
         def json(self):
             return {"error": "invalid_credentials"}
 
-    monkeypatch.setattr(api_its.requests, "post", lambda *a, **kw: FakeUnauthResp())
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: FakeUnauthResp())
 
     tok_bad = c.post(
         "/api/its/token",
@@ -2799,14 +2798,14 @@ def test_senior_review_hardening_fixes(env, monkeypatch):
         return b
 
     sql_statements: list[str] = []
-    real_connect = api_count.db.connect
+    real_connect = db.connect
 
     def traced_connect():
         conn = real_connect()
         conn.set_trace_callback(sql_statements.append)
         return conn
 
-    monkeypatch.setattr(api_count.db, "connect", traced_connect)
+    monkeypatch.setattr(db, "connect", traced_connect)
     dry_res = c.post(
         f"/api/sessions/{sid}/import-excel",
         headers=_auth(yt),
@@ -2819,7 +2818,7 @@ def test_senior_review_hardening_fixes(env, monkeypatch):
     upper_sqls = [s.strip().upper() for s in sql_statements]
     assert not any(s.startswith(("INSERT", "UPDATE", "DELETE", "BEGIN IMMEDIATE")) for s in upper_sqls)
 
-    monkeypatch.setattr(api_count.db, "connect", real_connect)
+    monkeypatch.setattr(db, "connect", real_connect)
     commit_res = c.post(
         f"/api/sessions/{sid}/import-excel",
         headers=_auth(yt),
