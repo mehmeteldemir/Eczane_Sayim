@@ -374,7 +374,7 @@ def test_stock_import_xlsx_csv_warnings_kind_and_delete_guard(env):
     imp_id = imp["import_id"]
 
     # CSV preview testi
-    csv_bytes = io.BytesIO(f"Barkod;Miktar;Ad\n{g_prod};2;TERMOMETRE\n".encode("utf-8"))
+    csv_bytes = io.BytesIO(f"Barkod;Miktar;Ad\n{g_prod};2;TERMOMETRE\n".encode())
     csv_prev = c.post(
         "/api/stock/preview",
         headers=_auth(at),
@@ -2132,7 +2132,7 @@ def test_scan_excel_import_datamatrix_and_barcode_quantities(env):
 
     # 3) Başlıksız CSV dosyası (1. satırdan doğrudan veri başlar, ham GS karakterli karekod + barkod)
     dm3 = f"01{g_drug}21SERXL003{gs1.GS}1729123110LOTXL1"
-    csv_content = f"{dm3};\n{ean_prod};7\n".encode("utf-8")
+    csv_content = f"{dm3};\n{ean_prod};7\n".encode()
     csv_imp = c.post(
         f"/api/sessions/{sid}/import-excel",
         headers=_auth(s1_tok),
@@ -2378,7 +2378,7 @@ def test_post_scan_stock_link_product_detail_recount_merge_manual_and_its_reconc
         f"{g_drug};SNMAIN01;LOTM1;2029-12-31\n"
         f"{g_drug};SNMAIN02;LOTM1;2029-12-31\n"
         f"{g_drug};SNITSONLY1;LOTM9;2029-12-31\n"
-    ).encode("utf-8")
+    ).encode()
 
     assert c.post(
         f"/api/its/reconcile/{sid_main}",

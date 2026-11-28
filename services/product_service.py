@@ -374,10 +374,9 @@ def _iter_sheet_rows(path: str, sheet_name: str | None, header_row: int):
             ws = wb[sheet_name]
         else:
             ws = wb.active
-        for xl, row in enumerate(
+        yield from enumerate(
             ws.iter_rows(min_row=header_row + 1, values_only=True), start=header_row + 1
-        ):
-            yield xl, row
+        )
     finally:
         wb.close()
 

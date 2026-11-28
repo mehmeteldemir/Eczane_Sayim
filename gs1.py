@@ -6,7 +6,6 @@ import calendar
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Optional
 
 import config
 
@@ -29,9 +28,9 @@ class ScanResult:
     raw: str
     kind: str = ""            # ilac | urun | bilinmiyor
     key: str = ""             # GTIN-14 veya iç barkod
-    serial: Optional[str] = None
-    lot: Optional[str] = None
-    expiry: Optional[str] = None   # ISO: YYYY-MM-DD
+    serial: str | None = None
+    lot: str | None = None
+    expiry: str | None = None   # ISO: YYYY-MM-DD
     warnings: list = field(default_factory=list)
     error: str = ""
 
@@ -70,7 +69,7 @@ def _valid_yymmdd(v):
     return dd == 0 or 1 <= dd <= calendar.monthrange(2000 + yy, mm)[1]
 
 
-def _parse_delimited(s: str) -> Optional[dict]:
+def _parse_delimited(s: str) -> dict | None:
     """GS ayırıcısı içeren GS1 dizesini doğrusal olarak ayrıştırır."""
     elems: dict[str, str] = {}
     i = 0
@@ -171,7 +170,7 @@ def _score_pharma(elems: dict, order: tuple, hints: list) -> tuple:
     return (hint_match, order_tier, plausible_exp, reasonable_lens, sn_len, -lot_len)
 
 
-def _parse_pharma_nogs(s: str, hints: list) -> Optional[dict]:
+def _parse_pharma_nogs(s: str, hints: list) -> dict | None:
     """GS içermeyen 01... ilaç karekodunda en iyi çekirdek GS1 eşleşmesini seçer."""
     if not s.startswith("01") or len(s) < 16:
         return None
@@ -265,7 +264,7 @@ def _normalize(raw: str) -> str:
     return s
 
 
-def _expiry_iso(yymmdd: str) -> Optional[str]:
+def _expiry_iso(yymmdd: str) -> str | None:
     yy, mm, dd = int(yymmdd[:2]), int(yymmdd[2:4]), int(yymmdd[4:6])
     year = 2000 + yy
     if dd == 0:                                            # GS1: gün 00 = ayın son günü
@@ -336,7 +335,7 @@ if __name__ == "__main__":
         "GS ile":     f"01{g}21ABC123{GS}17271231{'10'}LOT9",
         "GS yok":     f"01{g}21ABC123" + "17271231" + "10LOT9",
         "parantezli": f"(01){g}(21)ABC123(17)271200(10)LOT9",
-        "sembol id":  f"]d2" + f"01{g}21ABC123{GS}17271231",
+        "sembol id":  "]d2" + f"01{g}21ABC123{GS}17271231",
         "EAN13":      mk("869954601001"),
         "iç barkod":  "ABC-1234",
     }

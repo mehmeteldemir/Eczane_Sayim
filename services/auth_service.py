@@ -13,7 +13,6 @@ from common import FMT, fmt_date_tr, now, now_str
 from repositories.audit_repository import AuditRepository
 from repositories.user_repository import UserRepository
 from services.errors import (
-    ForbiddenError,
     LockedError,
     TooManyRequestsError,
     UnauthorizedError,

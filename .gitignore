@@ -5,6 +5,7 @@ __pycache__/
 venv/
 .pytest_cache/
 .coverage
+coverage.xml
 htmlcov/
 
 # Çalışma zamanı verisi (gizli / kişisel veri içerir)
