@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sayım — Eczane ve Medikal Stok Sayım Sistemi</title>
+  <script src="/static/js/theme-init.js?v=19"></script>
+  <link rel="stylesheet" href="/static/css/style.css?v=23">
+</head>
+<body>
+  <div id="top-progress" class="top-progress" aria-hidden="true"></div>
+  <!-- Giriş Ekranı -->
+  <section id="login-screen" class="auth-screen login-screen hidden">
+    <div class="login-shell">
+      <div class="login-hero">
+        <div class="login-badge">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+          </svg>
+          <span>Akıllı Medikal Barkod Algoritması</span>
+        </div>
+
+        <h1 class="login-hero-title">
+          Eczane stok sayımında
+          <span class="login-hero-accent">sıfır hata, tam denetim.</span>
+        </h1>
+
+        <p class="login-hero-desc">
+          İlaç Takip Sistemi (İTS), karekod serileştirme ve medikal sarf malzeme envanterinizi anlık ve güvenli olarak sayın, raporlayın ve eşitleyin.
+        </p>
+
+        <div class="login-features">
+          <div class="login-feat-card">
+            <div class="login-feat-icon is-teal" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7V5a2 2 0 0 1 2-2h2M20 7V5a2 2 0 0 0-2-2h-2M4 17v2a2 2 0 0 0 2 2h2M20 17v2a2 2 0 0 1-2 2h-2"/>
+                <path d="M8 7v10M12 7v10M16 7v10"/>
+              </svg>
+            </div>
+            <strong>Seri Karekod Okuma</strong>
+            <p>Kablosuz el terminali &amp; kamera ile anında tarama ve eşleme.</p>
+          </div>
+
+          <div class="login-feat-card">
+            <div class="login-feat-icon is-blue" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"/>
+                <polyline points="1 20 1 14 7 14"/>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+              </svg>
+            </div>
+            <strong>İTS Uyumlu Senkron</strong>
+            <p>Bakanlık veri tabanı ile anlık doğrulama ve stok mutabakatı.</p>
+          </div>
+
+          <div class="login-feat-card">
+            <div class="login-feat-icon is-emerald" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="18" rx="2"/>
+                <line x1="16" y1="2" x2="16" y2="6"/>
+                <line x1="8" y1="2" x2="8" y2="6"/>
+                <line x1="3" y1="10" x2="21" y2="10"/>
+                <path d="m9 16 2 2 4-4"/>
+              </svg>
+            </div>
+            <strong>Miad &amp; Kritik Stok Takibi</strong>
+            <p>Son kullanma tarihi yaklaşan ürünler için otomatik ikaz.</p>
+          </div>
+
+          <div class="login-feat-card">
+            <div class="login-feat-icon is-purple" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21.21 15.89A10 10 0 1 1 8 2.83"/>
+                <path d="M22 12A10 10 0 0 0 12 2v10z"/>
+              </svg>
+            </div>
+            <strong>Detaylı Sayım Raporu</strong>
+            <p>Excel, PDF ve entegre eczane otomasyon formatında dışa aktarım.</p>
+          </div>
+        </div>
+
+        <div class="login-trust">
+          <div class="login-trust-avatars" aria-hidden="true">
+            <span class="av-slate">EC</span>
+            <span class="av-green">MD</span>
+            <span class="av-blue">HB</span>
+          </div>
+          <span>3.200+ eczane ve sağlık kuruluşu tarafından tercih ediliyor.</span>
+        </div>
+      </div>
+
+      <div class="login-panel">
+        <div class="login-card">
+          <div class="login-card-bar" aria-hidden="true"></div>
+          <div class="login-card-head">
+            <div class="brand-mark login-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7V5a2 2 0 0 1 2-2h2M20 7V5a2 2 0 0 0-2-2h-2M4 17v2a2 2 0 0 0 2 2h2M20 17v2a2 2 0 0 1-2 2h-2"/>
+                <path d="M8 7v10M11 7v10M14 7v10M17 7v10"/>
+              </svg>
+            </div>
+            <div>
+              <h2>Sisteme Giriş</h2>
+              <p>Eczane veya Medikal Stok Hesabınız</p>
+            </div>
+          </div>
+
+          <form id="login-form" class="auth-form" autocomplete="on">
+            <div class="login-field">
+              <label class="login-label" for="login-username">KULLANICI ADI</label>
+              <div class="login-input-wrap">
+                <span class="login-input-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+                    <circle cx="12" cy="7" r="4"/>
+                  </svg>
+                </span>
+                <input id="login-username" name="username" type="text" required autocomplete="username" placeholder="ör. admin veya eczacı no" autofocus>
+              </div>
+            </div>
+
+            <div class="login-field">
+              <div class="login-label-row">
+                <label class="login-label" for="login-password">ŞİFRE</label>
+                <button id="login-forgot-btn" type="button" class="login-link-btn">Şifremi Unuttum</button>
+              </div>
+              <div class="login-input-wrap">
+                <span class="login-input-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="11" width="18" height="11" rx="2"/>
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                  </svg>
+                </span>
+                <input id="login-password" name="password" type="password" required autocomplete="current-password" placeholder="Şifrenizi girin">
+                <button id="login-pw-toggle" type="button" class="login-pw-toggle" aria-label="Şifreyi göster" aria-pressed="false" title="Şifreyi göster">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="login-options">
+              <label class="login-remember" for="login-remember">
+                <input id="login-remember" type="checkbox">
+                <span>Beni Hatırla</span>
+              </label>
+              <button id="login-terminal-mode" type="button" class="login-terminal-btn" aria-pressed="false" title="Giriş yaptıktan sonra doğrudan Sayım Ekranını aç">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="6" y="2" width="12" height="20" rx="2"/>
+                  <line x1="10" y1="18" x2="14" y2="18"/>
+                  <line x1="9" y1="6" x2="15" y2="6"/>
+                </svg>
+                <span>El Terminali Modu</span>
+              </button>
+            </div>
+
+            <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+
+            <button id="login-submit" type="submit" class="btn btn-lg btn-block login-submit-btn">
+              <span>Giriş Yap</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
+                <polyline points="10 17 15 12 10 7"/>
+                <line x1="15" y1="12" x2="3" y2="12"/>
+              </svg>
+            </button>
+          </form>
+
+          <div class="login-card-foot">
+            <button id="login-help-btn" type="button" class="login-help-btn">Yardım &amp; Dokümantasyon</button>
+          </div>
+        </div>
+
+        <div class="login-capabilities">
+          <span>✓ Karekod 2D Desteği</span>
+          <span class="login-cap-dot" aria-hidden="true">•</span>
+          <span>✓ Offline Sayım Özelliği</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Zorunlu Şifre Değiştirme Ekranı -->
+  <section id="force-pw-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-header">
+        <h2>Şifre Değişikliği Gerekli</h2>
+        <p class="muted">Güvenliğiniz için devam etmeden önce yeni bir şifre belirleyin.</p>
+      </div>
+      <form id="force-pw-form" class="auth-form">
+        <div class="field">
+          <label for="force-old-pw">Mevcut (Geçici) Şifre</label>
+          <input id="force-old-pw" type="password" required autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label for="force-new-pw">Yeni Şifre</label>
+          <input id="force-new-pw" type="password" required minlength="6" autocomplete="new-password" placeholder="En az 6 karakter">
+        </div>
+        <div class="field">
+          <label for="force-new-pw2">Yeni Şifre (Tekrar)</label>
+          <input id="force-new-pw2" type="password" required minlength="6" autocomplete="new-password">
+        </div>
+        <div id="force-pw-error" class="alert alert-error hidden" role="alert"></div>
+        <div class="form-actions">
+          <button type="button" id="force-logout-btn" class="btn btn-ghost">Çıkış</button>
+          <button type="submit" class="btn btn-primary">Şifreyi Kaydet ve Devam Et</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- Ana Uygulama Kabuğu -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Ana Menü">
+      <div class="sidebar-head">
+        <div class="brand-inline">
+          <div class="brand-mark sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7V5a2 2 0 0 1 2-2h2M20 7V5a2 2 0 0 0-2-2h-2M4 17v2a2 2 0 0 0 2 2h2M20 17v2a2 2 0 0 1-2 2h-2"/>
+              <path d="M8 7v10M12 7v10M16 7v10"/>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <strong>Sayım</strong>
+            <span>Stok &amp; İTS Takip</span>
+          </div>
+        </div>
+        <button id="sidebar-close" class="icon-btn mobile-only" aria-label="Menüyü kapat">✕</button>
+      </div>
+
+      <nav id="sidebar-nav" class="sidebar-nav"></nav>
+
+      <div class="sidebar-foot">
+        <div class="user-card">
+          <div class="user-avatar-wrap">
+            <div class="user-avatar" id="sb-avatar">A</div>
+            <span class="user-status-dot" aria-hidden="true"></span>
+          </div>
+          <div class="user-meta">
+            <div class="user-name" id="sb-fullname">-</div>
+            <div class="user-sub">
+              <span class="user-handle" id="sb-username">@-</span>
+              <span class="user-role-pill" id="sb-role">-</span>
+            </div>
+          </div>
+        </div>
+        <div class="sidebar-account-actions">
+          <button id="change-pw-btn" class="sidebar-action-btn" type="button" title="Şifreyi değiştir">Şifre</button>
+          <button id="logout-btn" class="sidebar-action-btn sidebar-action-logout" type="button" title="Oturumu kapat">Çıkış</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="menu-toggle" class="icon-btn mobile-only" aria-label="Menüyü aç">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 6h16M4 12h16M4 18h16"/>
+            </svg>
+          </button>
+          <div class="topbar-heading">
+            <span id="page-section" class="page-section">Genel Bakış</span>
+            <h2 id="page-title" class="page-title">Sayım</h2>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <span id="net-status-pill" class="net-pill hidden" role="status" aria-live="polite">Çevrimdışı</span>
+          <button id="cmd-palette-btn" class="cmd-trigger" type="button" title="Hızlı Geçiş (Ctrl+K)"><span>Hızlı Geçiş</span><kbd>Ctrl K</kbd></button>
+          <button id="quick-scan-btn" class="btn btn-sm btn-primary topbar-scan-btn hidden" type="button"></button>
+          <div class="topbar-tools">
+            <button id="sound-toggle" class="btn btn-sm btn-ghost" type="button" title="Sesli geri bildirim"></button>
+            <button id="theme-toggle" class="btn btn-sm btn-ghost" type="button" title="Tema değiştir"></button>
+          </div>
+        </div>
+      </header>
+
+      <main id="view-root" class="view-root"></main>
+    </div>
+  </div>
+
+  <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="print-report-root" class="print-report-root" aria-hidden="true"></div>
+
+  <script type="module" src="/static/js/app.js?v=23"></script>
+</body>
+</html>

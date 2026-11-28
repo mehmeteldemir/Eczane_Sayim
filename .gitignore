@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Çalışma zamanı verisi (gizli / kişisel veri içerir)
+*.db
+*.db-wal
+*.db-shm
+*.db.tmp
+backups/
+uploads/
+logs/
+*.log
+.secret_key
+sayim_config.ini
+
+# Büyük ikili dosyalar
+*.mp4
+Urun_Katalog.xlsx
+
+# Dağıtım paketleri
+dist/
+build/

@@ -1,0 +1,57 @@
+# Sayım Uygulaması Örnek Yapılandırma Dosyası
+# Kullanmak için bu dosyayı "sayim_config.ini" adıyla kopyalayıp düzenleyin.
+
+[sayim]
+# --- Sunucu ---
+host = 0.0.0.0
+port = 5000
+# db_path = sayim.db
+secret_key = degistir-beni
+debug_errors = false
+
+# --- Güvenlik ---
+token_ttl_hours = 12
+max_failed_logins = 5
+lock_minutes = 10
+min_password_len = 6
+
+# --- Sayım kuralları ---
+allow_any_barcode = true
+enforce_check_digit = false
+# GS ayırıcısı olmayan karekodlar için olası seri uzunlukları (virgülle ayırın)
+serial_len_hints = 
+# Okuyucuların GS (ASCII 29) yerine gönderdiği karakterler
+gs_aliases = <GS>,{GS},^],␝
+
+# --- Sayım ekranı ---
+max_qty_per_scan = 999
+# SKT geçmiş ilaç politikası: uyar | reddet
+expired_policy = uyar
+require_datamatrix_for_drugs = true
+show_stock_to_counter = false
+undo_window_minutes = 30
+max_batch_size = 500
+
+# --- Excel içe aktarma ---
+# upload_dir = uploads
+max_upload_mb = 20
+upload_keep_hours = 24
+preview_rows = 10
+error_report_limit = 200
+# Stok dosyasında aynı barkod tekrarı: topla | son | hata
+stock_dup_policy = topla
+empty_qty_as_zero = true
+# Stok adetleri ve sayim adetleri her zaman 0 veya pozitif tam sayi olmalidir
+allow_negative_stock = false
+
+# --- Rapor ve eşikler ---
+diff_tolerance_pct = 0.0
+diff_tolerance_qty = 0
+expiry_warn_days = 90
+report_default_limit = 100
+report_max_limit = 1000
+export_detail_sheet = true
+
+# --- Yedekleme ---
+# backup_dir = backups
+backup_keep = 14
