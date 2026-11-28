@@ -17,6 +17,7 @@ import db
 import events
 import maintenance
 import security
+import server
 from common import FMT, err, fmt_date_tr, login_required, now, now_str, ok
 
 logger = logging.getLogger("sayim")
@@ -853,7 +854,7 @@ def dashboard():
         top_users_scope=top_scope,
         network={
             "port": config.PORT,
-            "lan_urls": [f"http://{ip}:{config.PORT}" for ip in get_lan_ips()],
+            "lan_urls": [server.build_url(ip) for ip in get_lan_ips()],
         },
         server_time=now_str(),
     )
@@ -916,15 +917,10 @@ if __name__ == "__main__":
     db.init_db()
     logger.info("Sayım sunucusu başlatılıyor (%s:%s)", config.HOST, config.PORT)
     start_backup_scheduler()
-    lan_urls = [f"http://{ip}:{config.PORT}" for ip in get_lan_ips()]
+    lan_urls = [server.build_url(ip) for ip in get_lan_ips()]
     print("=" * 56)
-    print(f"  Yerel Erişim : http://127.0.0.1:{config.PORT}")
+    print(f"  Yerel Erişim : {server.build_url('127.0.0.1')}")
     for u in lan_urls:
         print(f"  Ağ / Mobil   : {u}")
     print("=" * 56)
-    try:
-        from waitress import serve
-        print(f"Waitress üretim sunucusu başlatılıyor ({config.HOST}:{config.PORT})...")
-        serve(app, host=config.HOST, port=config.PORT, threads=config.WAITRESS_THREADS)
-    except ImportError:
-        app.run(host=config.HOST, port=config.PORT, threaded=True)
+    server.serve_app(app, get_lan_ips())

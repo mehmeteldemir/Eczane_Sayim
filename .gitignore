@@ -26,3 +26,4 @@ Urun_Katalog.xlsx
 # Dağıtım paketleri
 dist/
 build/
+certs/

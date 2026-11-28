@@ -69,6 +69,16 @@ Kurulum tamamlandıktan sonra iki başlatma seçeneğiniz vardır:
 2. `baslat_tepsi.bat` tepsi simgesine sağ tıklayıp **"Ağ Adresini Kopyala"** deyin (veya `baslat.bat` konsolundaki `Ağ / Mobil : http://192.168.x.x:5000` adresini okuyun).
 3. Aynı Wi-Fi / yerel ağa bağlı telefon, tablet veya el terminalinin tarayıcısına bu adresi yazarak oturum açın.
 
+### HTTPS (Şifreli Bağlantı)
+
+Şifreler ve oturum bilgileri ağda şifreli taşınsın diye HTTPS önerilir. Telefon kamerası ile tarama gibi tarayıcı özellikleri de yalnızca HTTPS'te çalışır.
+
+1. `sayim_config.ini` dosyasının `[sayim]` bölümüne `https_enabled = true` ekleyin ve uygulamayı yeniden başlatın.
+2. İlk açılışta `certs/` klasöründe kendinden imzalı bir sertifika otomatik üretilir (localhost ve bilgisayarın ağ IP'lerini kapsar). Adresler artık `https://192.168.x.x:5000` olur.
+3. Tarayıcı ilk girişte **"Bağlantınız gizli değil"** uyarısı gösterir; **Gelişmiş → Siteye ilerle** diyerek bir kez onaylayın. Bu, sertifika kendinden imzalı olduğu için normaldir.
+4. Bilgisayarın IP adresi değişirse `certs/` klasörünü silip uygulamayı yeniden başlatın; yeni IP için sertifika yeniden üretilir.
+5. Kurumsal bir sertifikanız varsa `ssl_cert_file` ve `ssl_key_file` ayarlarıyla PEM dosyalarının yolunu verebilirsiniz.
+
 ---
 
 ## 6. Giriş Bilgileri, Şifre Sıfırlama ve Sıfır Kurulum

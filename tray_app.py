@@ -13,6 +13,7 @@ import webbrowser
 import app as sayim_app
 import config
 import db
+import server
 
 APP_TITLE = f"Sayım Sunucusu (Port: {config.PORT})"
 RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -26,12 +27,12 @@ ID_EXIT = 1005
 
 
 def get_local_url() -> str:
-    return f"http://127.0.0.1:{config.PORT}"
+    return server.build_url("127.0.0.1")
 
 
 def get_primary_lan_url() -> str:
     ips = sayim_app.get_lan_ips()
-    return f"http://{ips[0]}:{config.PORT}" if ips else get_local_url()
+    return server.build_url(ips[0]) if ips else get_local_url()
 
 
 def copy_to_clipboard(text: str) -> bool:
@@ -87,11 +88,7 @@ def start_server_threads():
     sayim_app.start_backup_scheduler()
 
     def _serve():
-        try:
-            from waitress import serve
-            serve(sayim_app.app, host=config.HOST, port=config.PORT, threads=config.WAITRESS_THREADS)
-        except ImportError:
-            sayim_app.app.run(host=config.HOST, port=config.PORT, threaded=True, use_reloader=False)
+        server.serve_app(sayim_app.app, sayim_app.get_lan_ips())
 
     t = threading.Thread(target=_serve, name="sayim-waitress", daemon=True)
     t.start()

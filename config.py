@@ -37,6 +37,9 @@ WAITRESS_THREADS = _get("waitress_threads", 48, int)
 SSE_MAX_SUBSCRIBERS = _get("sse_max_subscribers", 8, int)
 DB_PATH = _get("db_path", os.path.join(BASE_DIR, "sayim.db"))
 SECRET_KEY = _get("secret_key", "degistir-beni")
+HTTPS_ENABLED = _get("https_enabled", False, bool)
+SSL_CERT_FILE = _get("ssl_cert_file", os.path.join(BASE_DIR, "certs", "sayim_cert.pem"))
+SSL_KEY_FILE = _get("ssl_key_file", os.path.join(BASE_DIR, "certs", "sayim_key.pem"))
 
 # --- Güvenlik ---
 TOKEN_TTL_HOURS = _get("token_ttl_hours", 12, int)

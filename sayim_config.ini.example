@@ -55,3 +55,9 @@ export_detail_sheet = true
 # --- Yedekleme ---
 # backup_dir = backups
 backup_keep = 14
+
+# --- HTTPS ---
+# true yapılırsa certs/ klasöründe kendinden imzalı sertifika üretilir
+https_enabled = false
+# ssl_cert_file = certs/sayim_cert.pem
+# ssl_key_file = certs/sayim_key.pem
