@@ -29,6 +29,8 @@ max_qty_per_scan = 999
 expired_policy = uyar
 require_datamatrix_for_drugs = true
 show_stock_to_counter = false
+# Katalogda olmayan barkod okutulduğunda internette arayıp kataloğa otomatik kaydet
+auto_internet_lookup = true
 undo_window_minutes = 30
 max_batch_size = 500
 
@@ -55,6 +57,12 @@ export_detail_sheet = true
 # --- Yedekleme ---
 # backup_dir = backups
 backup_keep = 14
+# Otomatik yedekleme modu: interval | even_hours (çift saatler) | odd_hours (tek saatler)
+auto_backup_mode = interval
+auto_backup_hours = 0
+# Google Drive Masaüstü veya harici yedek senkron klasörü (boş = kapalı)
+backup_sync_dir = 
+backup_sync_keep = 14
 
 # --- HTTPS ---
 # true yapılırsa certs/ klasöründe kendinden imzalı sertifika üretilir

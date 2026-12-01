@@ -1,39 +1,12 @@
-from datetime import date, datetime
+"""HTTP katmanı yardımcıları (JSON yanıt üretimi ve kimlik doğrulama dekoratörü)."""
 from functools import wraps
-import re
 
 from flask import g, jsonify, request
 
-import db
-from repositories.user_repository import UserRepository
-from security import hash_token
+from core_time import FMT, fmt_date_tr, now, now_str  # noqa: F401
+from services.auth_service import AuthService
 
-FMT = "%Y-%m-%d %H:%M:%S"
-_ISO_DT_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?))?$")
-
-
-def fmt_date_tr(val):
-    """ISO tarih/zaman değerini gg.aa.yyyy (varsa saatle) biçimine çevirir."""
-    if not val:
-        return ""
-    if isinstance(val, datetime):
-        return val.strftime("%d.%m.%Y %H:%M:%S")
-    if isinstance(val, date):
-        return val.strftime("%d.%m.%Y")
-    s = str(val).strip()
-    m = _ISO_DT_RE.match(s)
-    if not m:
-        return s
-    d_part = f"{m.group(3)}.{m.group(2)}.{m.group(1)}"
-    return f"{d_part} {m.group(4)}" if m.group(4) else d_part
-
-
-def now():
-    return datetime.now()
-
-
-def now_str():
-    return now().strftime(FMT)
+_auth_service = AuthService()
 
 
 def err(msg, code=400, /, **extra):
@@ -54,16 +27,15 @@ def login_required(*roles, allow_pending=False):
             if not auth.startswith("Bearer "):
                 return err("Oturum gerekli", 401)
             token = auth[7:].strip()
-            with db.get_conn() as conn:
-                row = UserRepository(conn).find_session_by_token_hash(hash_token(token))
-                if not row or row["expires_at"] < now_str() or not row["active"]:
-                    return err("Oturum geçersiz veya süresi dolmuş", 401)
-                if row["must_change_password"] and not allow_pending:
-                    return err("Önce şifrenizi değiştirmelisiniz", 403)
-                if roles and row["role"] not in roles:
-                    return err("Bu işlem için yetkiniz yok", 403)
-                g.user = dict(row)
-                g.token = token
+            user, status_code, message = _auth_service.authenticate_token(
+                token,
+                roles=roles,
+                allow_pending=allow_pending,
+            )
+            if user is None:
+                return err(message, status_code)
+            g.user = user
+            g.token = token
             return fn(*args, **kwargs)
         return wrapper
     return deco

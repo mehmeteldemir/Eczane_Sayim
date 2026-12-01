@@ -64,6 +64,9 @@ BACKUP_DIR = _get("backup_dir", os.path.join(BASE_DIR, "backups"))
 LOG_DIR = _get("log_dir", os.path.join(BASE_DIR, "logs"))
 BACKUP_KEEP = _get("backup_keep", 14, int)
 AUTO_BACKUP_HOURS = _get("auto_backup_hours", 0, int)
+AUTO_BACKUP_MODE = _get("auto_backup_mode", "interval")  # interval | even_hours | odd_hours
+BACKUP_SYNC_DIR = _get("backup_sync_dir", "")
+BACKUP_SYNC_KEEP = _get("backup_sync_keep", 14, int)
 
 # --- Kalite & Anomali Denetimi ---
 ANOMALY_HIGH_QTY = _get("anomaly_high_qty", 50, int)
@@ -89,6 +92,7 @@ MAX_QTY_PER_SCAN = _get("max_qty_per_scan", 999, int)
 EXPIRED_POLICY = _get("expired_policy", "uyar")                 # uyar | reddet
 REQUIRE_DATAMATRIX_FOR_DRUGS = _get("require_datamatrix_for_drugs", True, bool)
 SHOW_STOCK_TO_COUNTER = _get("show_stock_to_counter", False, bool)
+AUTO_INTERNET_LOOKUP = _get("auto_internet_lookup", True, bool)
 UNDO_WINDOW_MINUTES = _get("undo_window_minutes", 30, int)
 MAX_BATCH_SIZE = _get("max_batch_size", 500, int)
 
@@ -101,6 +105,7 @@ EXPORT_DETAIL_SHEET = _get("export_detail_sheet", True, bool)
 EDITABLE_SETTINGS = {
     "show_stock_to_counter": ("SHOW_STOCK_TO_COUNTER", "bool", None),
     "require_datamatrix_for_drugs": ("REQUIRE_DATAMATRIX_FOR_DRUGS", "bool", None),
+    "auto_internet_lookup": ("AUTO_INTERNET_LOOKUP", "bool", None),
     "expired_policy": ("EXPIRED_POLICY", "enum", ("uyar", "reddet")),
     "expiry_warn_days": ("EXPIRY_WARN_DAYS", "int", (1, 3650)),
     "max_qty_per_scan": ("MAX_QTY_PER_SCAN", "int", (1, 100000)),
@@ -110,6 +115,9 @@ EDITABLE_SETTINGS = {
     "stock_dup_policy": ("STOCK_DUP_POLICY", "enum", ("topla", "son", "hata")),
     "backup_keep": ("BACKUP_KEEP", "int", (1, 100)),
     "auto_backup_hours": ("AUTO_BACKUP_HOURS", "int", (0, 720)),
+    "auto_backup_mode": ("AUTO_BACKUP_MODE", "enum", ("interval", "even_hours", "odd_hours")),
+    "backup_sync_dir": ("BACKUP_SYNC_DIR", "str", 500),
+    "backup_sync_keep": ("BACKUP_SYNC_KEEP", "int", (1, 200)),
     "anomaly_high_qty": ("ANOMALY_HIGH_QTY", "int", (2, 100000)),
     "export_detail_sheet": ("EXPORT_DETAIL_SHEET", "bool", None),
 }
@@ -168,6 +176,19 @@ def _coerce_setting(key, raw):
         if val < lo or val > hi:
             raise ValueError(f"'{key}' {lo} ile {hi} arasında olmalıdır")
         return round(val, 4)
+
+    if kind == "str":
+        if raw is None:
+            return ""
+        if isinstance(raw, (bool, list, dict)):
+            raise ValueError(f"'{key}' metin olmalıdır")
+        val = str(raw).strip()
+        if any(ch in val for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"'{key}' geçersiz karakter içeriyor")
+        max_len = int(extra) if extra else 500
+        if len(val) > max_len:
+            raise ValueError(f"'{key}' en fazla {max_len} karakter olabilir")
+        return val
 
     raise ValueError(f"Desteklenmeyen ayar türü: {key}")
 

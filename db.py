@@ -1,7 +1,9 @@
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import string
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -217,7 +219,6 @@ def connect():
     conn = sqlite3.connect(config.DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA temp_store = MEMORY")
@@ -327,6 +328,7 @@ def _migrate_token_hashes(conn):
 def init_db():
     os.makedirs(os.path.dirname(os.path.abspath(config.DB_PATH)), exist_ok=True)
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         _migrate(conn)
         conn.executescript(SCHEMA)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -344,10 +346,10 @@ def init_db():
             print("=" * 50)
 
 
-def create_backup() -> dict:
+def create_backup(now_dt: datetime | None = None) -> dict:
     os.makedirs(config.BACKUP_DIR, exist_ok=True)
-    now_dt = datetime.now()
-    base = f"sayim_{now_dt:%Y%m%d_%H%M%S}"
+    ref_dt = now_dt or datetime.now()
+    base = f"sayim_{ref_dt:%Y%m%d_%H%M%S}"
     fname = f"{base}.db"
     dst_path = os.path.join(config.BACKUP_DIR, fname)
     suffix = 1
@@ -366,6 +368,9 @@ def create_backup() -> dict:
     finally:
         src.close()
     os.replace(tmp_path, dst_path)
+    if now_dt is not None:
+        ts = ref_dt.timestamp()
+        os.utime(dst_path, (ts, ts))
 
     keep = max(int(config.BACKUP_KEEP), 1)
     files = sorted(
@@ -379,11 +384,96 @@ def create_backup() -> dict:
             except OSError:
                 pass
 
+    sync_info = sync_backup_to_external_dir(fname)
+
     return {
         "filename": fname,
         "size": os.path.getsize(dst_path),
-        "created_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": ref_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "sync": sync_info,
     }
+
+
+def sync_backup_to_external_dir(
+    filename: str,
+    sync_dir: str | None = None,
+    keep: int | None = None,
+) -> dict:
+    """Alınan yedeği harici klasöre (ör. Google Drive senkron klasörü) atomik olarak kopyalar."""
+    target_dir = (config.BACKUP_SYNC_DIR if sync_dir is None else sync_dir or "").strip()
+    if not target_dir:
+        return {"enabled": False, "synced": False, "path": None, "error": None}
+    if not _BACKUP_RE.match(filename or ""):
+        return {"enabled": True, "synced": False, "path": None, "error": "Geçersiz yedek dosya adı"}
+
+    src_dir = os.path.abspath(config.BACKUP_DIR)
+    src_path = os.path.abspath(os.path.join(src_dir, filename))
+    dst_dir = os.path.abspath(target_dir)
+    if not os.path.isfile(src_path):
+        return {"enabled": True, "synced": False, "path": None, "error": "Kaynak yedek bulunamadı"}
+    if os.path.normcase(src_dir) == os.path.normcase(dst_dir):
+        return {"enabled": True, "synced": True, "path": src_path, "skipped": True, "error": None}
+
+    dst_path = os.path.join(dst_dir, filename)
+    tmp_path = dst_path + ".tmp"
+    try:
+        os.makedirs(dst_dir, exist_ok=True)
+        shutil.copy2(src_path, tmp_path)
+        os.replace(tmp_path, dst_path)
+
+        keep_limit = max(int(config.BACKUP_SYNC_KEEP if keep is None else keep), 1)
+        files = sorted(
+            (f for f in os.listdir(dst_dir) if _BACKUP_RE.match(f)),
+            key=_backup_sort_key,
+        )
+        if len(files) > keep_limit:
+            for old in files[:len(files) - keep_limit]:
+                try:
+                    os.remove(os.path.join(dst_dir, old))
+                except OSError:
+                    pass
+        return {"enabled": True, "synced": True, "path": dst_path, "error": None}
+    except OSError as exc:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return {"enabled": True, "synced": False, "path": dst_path, "error": str(exc)}
+
+
+def detect_google_drive_dirs() -> list[dict]:
+    """Bilgisayardaki olası Google Drive Masaüstü klasörlerini otomatik tespit eder."""
+    candidates: list[str] = []
+    drive_subfolders = ("Drive'ım", "My Drive", "Google Drive")
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if not os.path.isdir(root):
+            continue
+        for sub in drive_subfolders:
+            p = os.path.join(root, sub)
+            if os.path.isdir(p):
+                candidates.append(p)
+
+    user_home = os.path.expanduser("~")
+    if user_home and os.path.isdir(user_home):
+        for sub in ("Google Drive", "Drive'ım", "Google Drive'ım", "My Drive"):
+            p = os.path.join(user_home, sub)
+            if os.path.isdir(p):
+                candidates.append(p)
+
+    seen: set[str] = set()
+    results: list[dict] = []
+    for path in candidates:
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        results.append({
+            "root": path,
+            "suggested": os.path.join(path, "SayimYedekleri"),
+        })
+    return results
 
 
 def list_backups() -> list[dict]:
@@ -409,7 +499,11 @@ def list_backups() -> list[dict]:
     return out
 
 
-def restore_backup(filename: str) -> dict:
+def restore_backup(
+    filename: str,
+    *,
+    preserve_token: tuple[str, int, str] | None = None,
+) -> dict:
     if not _BACKUP_RE.match(filename or ""):
         raise ValueError("Geçersiz yedek dosya adı")
     backup_dir = os.path.abspath(config.BACKUP_DIR)
@@ -450,8 +544,21 @@ def restore_backup(filename: str) -> dict:
         src.close()
 
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         _migrate(conn)
         conn.executescript(SCHEMA)
+        conn.execute("DELETE FROM tokens")
+        if preserve_token is not None:
+            token_hash, user_id, expires_at = preserve_token
+            row = conn.execute(
+                "SELECT id FROM users WHERE id = ? AND active = 1 AND role = 'admin'",
+                (user_id,),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "INSERT INTO tokens(token, user_id, expires_at) VALUES (?, ?, ?)",
+                    (token_hash, user_id, expires_at),
+                )
 
     return {"restored": filename, "safety_backup": safety["filename"]}
 

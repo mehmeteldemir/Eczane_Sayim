@@ -9,6 +9,7 @@ export async function render(container, ctx) {
   let settings = {};
   let backups = [];
   let audits = [];
+  let syncStatus = null;
   let integrityReport = null;
   let auditLimit = 100;
   let auditQuery = "";
@@ -16,14 +17,16 @@ export async function render(container, ctx) {
   async function loadAll() {
     const auditQs = new URLSearchParams({ limit: String(auditLimit) });
     if (auditQuery.trim()) auditQs.set("q", auditQuery.trim());
-    const [sRes, bRes, aRes] = await Promise.all([
+    const [sRes, bRes, aRes, syncRes] = await Promise.all([
       apiFetch("/api/settings"),
       apiFetch("/api/backups"),
       apiFetch(`/api/audit?${auditQs.toString()}`),
+      apiFetch("/api/backups/sync-status"),
     ]);
     settings = sRes.settings || {};
     backups = bRes.backups || [];
     audits = aRes.items || [];
+    syncStatus = syncRes.sync || null;
     draw();
   }
 
@@ -50,7 +53,15 @@ export async function render(container, ctx) {
     `).join("");
   }
 
+  function formatScheduleLabel(mode, hours) {
+    if (mode === "even_hours") return "Çift saat başlarında (00:00, 02:00, …, 22:00)";
+    if (mode === "odd_hours") return "Tek saat başlarında (01:00, 03:00, …, 23:00)";
+    return hours > 0 ? `Her ${hours} saatte bir` : "Kapalı";
+  }
+
   function renderSettingsTab() {
+    const mode = settings.auto_backup_mode || "interval";
+    const detected = (syncStatus && syncStatus.detected_drive_dirs) || [];
     return `
       <form id="settings-form" style="display:flex;flex-direction:column;gap:16px;">
         <div class="alert alert-info">
@@ -67,6 +78,10 @@ export async function render(container, ctx) {
             <label class="check-row">
               <input id="set-req-dm" type="checkbox" ${settings.require_datamatrix_for_drugs ? "checked" : ""}>
               <span>İlaç olarak tanımlı ürünlerde düz barkodu reddet (karekod zorunlu)</span>
+            </label>
+            <label class="check-row">
+              <input id="set-auto-lookup" type="checkbox" ${settings.auto_internet_lookup ? "checked" : ""}>
+              <span>Katalogda olmayan barkod okutulduğunda internetten otomatik arayıp kataloğa kaydet</span>
             </label>
           </div>
           <div class="form-row" style="margin-top:12px;">
@@ -124,14 +139,54 @@ export async function render(container, ctx) {
               </select>
             </div>
             <div class="field">
-              <label for="set-backup-keep">Saklanacak En Güncel Yedek Sayısı</label>
+              <label for="set-backup-keep">Yerelde Saklanacak Yedek Sayısı</label>
               <input id="set-backup-keep" type="number" min="1" max="100" value="${esc(settings.backup_keep ?? 14)}">
             </div>
+          </div>
+
+          <div class="form-row" style="margin-top:12px;">
             <div class="field">
-              <label for="set-auto-backup-hrs">Otomatik Yedekleme Aralığı (Saat, 0=Kapalı)</label>
-              <input id="set-auto-backup-hrs" type="number" min="0" max="720" value="${esc(settings.auto_backup_hours ?? 0)}">
+              <label for="set-auto-backup-mode">Otomatik Yedekleme Zamanlaması</label>
+              <select id="set-auto-backup-mode">
+                <option value="even_hours" ${mode === "even_hours" ? "selected" : ""}>Çift saat başlarında (00:00, 02:00, …, 22:00)</option>
+                <option value="odd_hours" ${mode === "odd_hours" ? "selected" : ""}>Tek saat başlarında (01:00, 03:00, …, 23:00)</option>
+                <option value="interval" ${mode === "interval" ? "selected" : ""}>Saat aralığına göre (interval)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="set-auto-backup-hrs">Aralık Modu İçin Saat (0=Kapalı)</label>
+              <input id="set-auto-backup-hrs" type="number" min="0" max="720" value="${esc(settings.auto_backup_hours ?? 0)}" ${mode !== "interval" ? "disabled" : ""}>
+            </div>
+            <div class="field">
+              <label for="set-sync-keep">Google Drive'da Saklanacak Yedek</label>
+              <input id="set-sync-keep" type="number" min="1" max="200" value="${esc(settings.backup_sync_keep ?? 14)}">
             </div>
           </div>
+
+          <div class="form-row" style="margin-top:12px;align-items:flex-end;">
+            <div class="field" style="flex:2;">
+              <label for="set-sync-dir">Google Drive / Harici Yedek Klasörü (Boş = Kapalı)</label>
+              <input id="set-sync-dir" type="text" maxlength="500" placeholder="Örn: G:\\Drive'ım\\SayimYedekleri" value="${esc(settings.backup_sync_dir ?? "")}">
+            </div>
+            <div class="field" style="flex:0 0 auto;">
+              <button id="test-sync-dir-btn" type="button" class="btn btn-outline">Klasörü Test Et</button>
+            </div>
+          </div>
+          ${detected.length ? `
+            <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <span class="soft" style="font-size:12px;">Algılanan Google Drive:</span>
+              ${detected.map((d) => `
+                <button type="button" class="btn btn-sm btn-ghost use-drive-dir" data-path="${esc(d.suggested)}" style="font-size:12px;border:1px solid var(--border);">
+                  ${esc(d.suggested)}
+                </button>
+              `).join("")}
+            </div>
+          ` : `
+            <div class="soft" style="font-size:12px;margin-top:6px;">
+              İpucu: Google Drive Masaüstü kuruluysa <code>G:\\Drive'ım\\SayimYedekleri</code> gibi senkron klasörünüzü yazıp <strong>Klasörü Test Et</strong> ile doğrulayabilirsiniz.
+            </div>
+          `}
+
           <label class="check-row" style="margin-top:12px;">
             <input id="set-detail-sheet" type="checkbox" ${settings.export_detail_sheet ? "checked" : ""}>
             <span>Excel raporuna ham "Okutmalar" sayfasını ekle</span>
@@ -147,7 +202,32 @@ export async function render(container, ctx) {
 
   function renderBackupsTab() {
     const ic = integrityReport;
+    const ss = syncStatus;
+    const schedLabel = ss ? formatScheduleLabel(ss.auto_backup_mode, ss.auto_backup_hours) : "—";
+    const syncBadge = !ss || !ss.enabled
+      ? `<span class="badge badge-neutral">Tanımlı Değil</span>`
+      : ss.dir_writable
+        ? `<span class="badge badge-ok">Hazır (${ss.synced_count} yedek)</span>`
+        : `<span class="badge badge-warn">Erişim Bekleniyor</span>`;
     return `
+      <div class="card" style="background:var(--surface-alt);box-shadow:none;margin-bottom:14px;">
+        <div class="card-head" style="margin-bottom:6px;">
+          <div>
+            <h4 style="margin:0;font-size:14px;">Otomatik Yedekleme &amp; Google Drive Senkronu</h4>
+            <div class="soft" style="font-size:12.5px;">
+              Zamanlama: <strong>${esc(schedLabel)}</strong>
+              ${ss && ss.next_scheduled_at ? ` · Sonraki planlı yedek: <strong class="mono">${esc(fmtDateTime(ss.next_scheduled_at))}</strong>` : ""}
+            </div>
+          </div>
+          ${syncBadge}
+        </div>
+        <div class="soft" style="font-size:12.5px;">
+          Hedef Klasör: ${ss && ss.backup_sync_dir ? `<code class="mono">${esc(ss.backup_sync_dir)}</code>` : `<em>Ayarlar sekmesinden Google Drive klasörünüzü tanımlayabilirsiniz.</em>`}
+          ${ss && ss.latest_synced ? ` · Son kopyalanan: <span class="mono">${esc(ss.latest_synced.filename)}</span>` : ""}
+          ${ss && ss.enabled && !ss.dir_writable && ss.error ? `<div style="color:var(--warn);margin-top:4px;">${esc(ss.error)}</div>` : ""}
+        </div>
+      </div>
+
       <div class="card" style="background:var(--surface-alt);box-shadow:none;margin-bottom:14px;">
         <div class="card-head" style="margin-bottom:${ic ? "10px" : "0"};">
           <div>
@@ -253,6 +333,37 @@ export async function render(container, ctx) {
     });
 
     if (tab === "settings") {
+      const modeSel = container.querySelector("#set-auto-backup-mode");
+      const hrsInp = container.querySelector("#set-auto-backup-hrs");
+      const syncDirInp = container.querySelector("#set-sync-dir");
+      if (modeSel && hrsInp) {
+        modeSel.onchange = () => {
+          hrsInp.disabled = modeSel.value !== "interval";
+        };
+      }
+      container.querySelectorAll(".use-drive-dir").forEach((btn) => {
+        btn.onclick = () => {
+          if (syncDirInp) syncDirInp.value = btn.dataset.path || "";
+        };
+      });
+      const testSyncBtn = container.querySelector("#test-sync-dir-btn");
+      if (testSyncBtn) {
+        testSyncBtn.onclick = async () => {
+          testSyncBtn.disabled = true;
+          try {
+            const res = await apiFetch("/api/backups/sync-test", {
+              method: "POST",
+              body: { backup_sync_dir: syncDirInp ? syncDirInp.value : "" },
+            });
+            toast(`${res.message}: ${res.path}`, "ok", 4500);
+          } catch (err) {
+            toast(err.message, "error");
+          } finally {
+            testSyncBtn.disabled = false;
+          }
+        };
+      }
+
       const form = container.querySelector("#settings-form");
       form.onsubmit = async (e) => {
         e.preventDefault();
@@ -262,6 +373,7 @@ export async function render(container, ctx) {
           const payload = {
             show_stock_to_counter: container.querySelector("#set-show-stock").checked,
             require_datamatrix_for_drugs: container.querySelector("#set-req-dm").checked,
+            auto_internet_lookup: container.querySelector("#set-auto-lookup").checked,
             max_qty_per_scan: Number(container.querySelector("#set-max-qty").value),
             undo_window_minutes: Number(container.querySelector("#set-undo-min").value),
             anomaly_high_qty: Number(container.querySelector("#set-anom-qty").value),
@@ -271,11 +383,16 @@ export async function render(container, ctx) {
             diff_tolerance_pct: Number(container.querySelector("#set-tol-pct").value),
             stock_dup_policy: container.querySelector("#set-dup-policy").value,
             backup_keep: Number(container.querySelector("#set-backup-keep").value),
-            auto_backup_hours: Number(container.querySelector("#set-auto-backup-hrs").value),
+            auto_backup_mode: modeSel.value,
+            auto_backup_hours: Number(hrsInp.value),
+            backup_sync_dir: syncDirInp.value.trim(),
+            backup_sync_keep: Number(container.querySelector("#set-sync-keep").value),
             export_detail_sheet: container.querySelector("#set-detail-sheet").checked,
           };
           const res = await apiFetch("/api/settings", { method: "PATCH", body: payload });
           settings = res.settings || settings;
+          const syncRes = await apiFetch("/api/backups/sync-status");
+          syncStatus = syncRes.sync || syncStatus;
           if (ctx.reloadConfig) await ctx.reloadConfig();
           toast("Ayarlar kaydedildi ve anında uygulandı", "ok");
         } catch (err) {
@@ -323,7 +440,14 @@ export async function render(container, ctx) {
         createBtn.disabled = true;
         try {
           const res = await apiFetch("/api/backups", { method: "POST" });
-          toast(`Yedek alındı: ${res.backup.filename}`, "ok");
+          const sync = res.backup && res.backup.sync;
+          if (sync && sync.enabled && sync.synced) {
+            toast(`Yedek alındı ve Google Drive klasörüne kopyalandı: ${res.backup.filename}`, "ok", 4500);
+          } else if (sync && sync.enabled && !sync.synced) {
+            toast(`Yerel yedek alındı (${res.backup.filename}), ancak harici klasöre kopyalanamadı: ${sync.error}`, "warn", 6000);
+          } else {
+            toast(`Yedek alındı: ${res.backup.filename}`, "ok");
+          }
           await loadAll();
         } catch (e) {
           toast(e.message, "error");

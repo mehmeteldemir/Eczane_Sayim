@@ -37,13 +37,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "PORT=5000"
-for /f "usebackq delims=" %%P in (`"%PY%" %PYARG% -c "import config; print(config.PORT)" 2^>nul`) do set "PORT=%%P"
+set "APP_URL=http://127.0.0.1:5000"
+for /f "usebackq delims=" %%U in (`%PY% %PYARG% server.py 2^>nul`) do set "APP_URL=%%U"
 
 echo ==================================================
 echo   Sayim - Eczane ve Medikal Stok Sayim Sistemi
-echo   Port: %PORT%
+echo   Adres: %APP_URL%
 echo ==================================================
-start "" /b cmd /c "timeout /t 2 /nobreak >nul & start http://127.0.0.1:%PORT%"
+start "" /b cmd /c "timeout /t 2 /nobreak >nul & start %APP_URL%"
 "%PY%" %PYARG% app.py
 pause

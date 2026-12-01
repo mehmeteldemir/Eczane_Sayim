@@ -4,7 +4,7 @@ import binascii
 import csv
 import hashlib
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from io import BytesIO, StringIO
 
 from openpyxl import Workbook
@@ -13,10 +13,11 @@ from openpyxl.utils import get_column_letter
 
 import config
 import db
-from common import fmt_date_tr, now, now_str
+from core_time import fmt_date_tr, now, now_str
 from repositories.audit_repository import AuditRepository
 from repositories.report_repository import ReportRepository
 from services.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from services.pdf_protocol_renderer import render_protocol_pdf
 from services.session_service import can_see_session
 from services.spreadsheet import canonical_gs1
 
@@ -51,6 +52,24 @@ SIGNATURE_ROLES = {
     "eczaci": "Eczacı / Mesul Müdür",
     "denetci": "Kontrol / Onay",
 }
+ROLE_LABELS = {
+    "admin": "Yönetici",
+    "yetkili": "Yetkili",
+    "sayimci": "Sayımcı",
+}
+_TR_MONTHS = (
+    "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+    "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+)
+_EXPIRY_BUCKETS = (
+    ("expired", "SKT Geçmiş"),
+    ("d0_30", "0–30 Gün"),
+    ("d31_90", "31–90 Gün"),
+    ("m3_6", "3–6 Ay"),
+    ("m6_12", "6–12 Ay"),
+    ("m12_plus", "12+ Ay"),
+    ("no_expiry", "SKT Yok"),
+)
 HEADER_FILL = PatternFill("solid", fgColor="1F3864")
 
 _TR = str.maketrans("İIıÇçĞğÖöŞşÜü", "iiiccggoossuu")
@@ -577,6 +596,362 @@ def _validate_signature_png(sig_data: str) -> str | None:
     return None
 
 
+def _expiry_bucket_code(days_left: int | None) -> str:
+    if days_left is None:
+        return "no_expiry"
+    if days_left < 0:
+        return "expired"
+    if days_left <= 30:
+        return "d0_30"
+    if days_left <= 90:
+        return "d31_90"
+    if days_left <= 180:
+        return "m3_6"
+    if days_left <= 365:
+        return "m6_12"
+    return "m12_plus"
+
+
+def _format_month_tr(ym: str) -> str:
+    try:
+        year_s, month_s = ym.split("-", 1)
+        m_idx = int(month_s)
+        if 1 <= m_idx <= 12:
+            return f"{_TR_MONTHS[m_idx]} {year_s}"
+    except (ValueError, AttributeError):
+        pass
+    return ym
+
+
+def _parse_dt(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _format_hour_tr(hour_key: str) -> str:
+    try:
+        dt = datetime.strptime(hour_key, "%Y-%m-%d %H")
+        return dt.strftime("%d.%m %H:00")
+    except ValueError:
+        return hour_key
+
+
+def _clean_areas(raw_areas: str | None) -> str:
+    if not raw_areas:
+        return ""
+    parts = sorted({p.strip() for p in str(raw_areas).split(",") if p.strip()})
+    return ", ".join(parts)
+
+
+def _build_expiry_analysis(repo: ReportRepository, sess, only_multi_lot: bool = False) -> dict:
+    raw_rows = repo.get_expiry_lot_detail_rows(sess["id"], sess["stock_import_id"])
+    today = date.today()
+    today_ym = today.strftime("%Y-%m")
+
+    bucket_map = {
+        code: {
+            "code": code,
+            "label": label,
+            "units": 0,
+            "value": 0.0,
+            "lot_count": 0,
+            "_keys": set(),
+        }
+        for code, label in _EXPIRY_BUCKETS
+    }
+    monthly_map: dict[str, dict] = {}
+    products_map: dict[str, dict] = {}
+
+    total_units = 0
+    total_value = 0.0
+    priced_units = 0
+
+    for r in raw_rows:
+        exp_str = (r["expiry"] or "").strip() or None
+        days_left, skt_label = _skt_status(exp_str)
+        qty = _num(r["qty"])
+        price = round(float(r["price"]), 2) if r["price"] is not None else None
+        val = round(float(r["qty"]) * price, 2) if price is not None else None
+        areas = _clean_areas(r["areas"])
+
+        total_units += qty
+        if val is not None:
+            total_value += val
+            priced_units += qty
+
+        b_code = _expiry_bucket_code(days_left)
+        b_entry = bucket_map[b_code]
+        b_entry["units"] += qty
+        if val is not None:
+            b_entry["value"] = round(b_entry["value"] + val, 2)
+        b_entry["lot_count"] += 1
+        b_entry["_keys"].add(r["key"])
+
+        if exp_str and len(exp_str) >= 7:
+            ym = exp_str[:7]
+            m_entry = monthly_map.setdefault(ym, {
+                "month": ym,
+                "label": _format_month_tr(ym),
+                "is_expired": ym < today_ym,
+                "units": 0,
+                "value": 0.0,
+                "lot_count": 0,
+                "_keys": set(),
+            })
+            m_entry["units"] += qty
+            if val is not None:
+                m_entry["value"] = round(m_entry["value"] + val, 2)
+            m_entry["lot_count"] += 1
+            m_entry["_keys"].add(r["key"])
+
+        p_entry = products_map.setdefault(r["key"], {
+            "key": r["key"],
+            "name": r["name"] or "",
+            "company": (r["company"] or "").strip(),
+            "reg_type": r["reg_type"] or "normal",
+            "cold_chain": bool(r["cold_chain"]),
+            "total_qty": 0,
+            "total_value": 0.0,
+            "_has_price": False,
+            "lots": [],
+        })
+        p_entry["total_qty"] += qty
+        if val is not None:
+            p_entry["total_value"] = round(p_entry["total_value"] + val, 2)
+            p_entry["_has_price"] = True
+        p_entry["lots"].append({
+            "lot": (r["lot"] or "").strip(),
+            "expiry": exp_str or "",
+            "days_left": days_left,
+            "skt_status": skt_label,
+            "qty": qty,
+            "price": price,
+            "value": val,
+            "areas": areas,
+        })
+
+    buckets = []
+    for code, _ in _EXPIRY_BUCKETS:
+        b = bucket_map[code]
+        pct = round(100.0 * b["units"] / total_units, 1) if total_units else 0.0
+        buckets.append({
+            "code": b["code"],
+            "label": b["label"],
+            "units": _num(b["units"]),
+            "value": round(b["value"], 2),
+            "product_count": len(b["_keys"]),
+            "lot_count": b["lot_count"],
+            "pct": pct,
+        })
+
+    monthly = []
+    for ym in sorted(monthly_map):
+        m = monthly_map[ym]
+        monthly.append({
+            "month": m["month"],
+            "label": m["label"],
+            "is_expired": m["is_expired"],
+            "units": _num(m["units"]),
+            "value": round(m["value"], 2),
+            "product_count": len(m["_keys"]),
+            "lot_count": m["lot_count"],
+        })
+
+    fefo_all = []
+    multi_lot_products = 0
+    for p in products_map.values():
+        p["lots"].sort(key=lambda x: (x["expiry"] == "", x["expiry"], x["lot"]))
+        for idx, lot_item in enumerate(p["lots"], 1):
+            lot_item["fefo_order"] = idx
+        lot_count = len(p["lots"])
+        if lot_count >= 2:
+            multi_lot_products += 1
+        earliest = p["lots"][0] if p["lots"] else None
+        fefo_all.append({
+            "key": p["key"],
+            "name": p["name"],
+            "company": p["company"],
+            "reg_type": p["reg_type"],
+            "cold_chain": p["cold_chain"],
+            "total_qty": _num(p["total_qty"]),
+            "total_value": round(p["total_value"], 2) if p["_has_price"] else None,
+            "lot_count": lot_count,
+            "is_multi_lot": lot_count >= 2,
+            "earliest_expiry": earliest["expiry"] if earliest else "",
+            "earliest_days_left": earliest["days_left"] if earliest else None,
+            "lots": p["lots"],
+        })
+
+    fefo_all.sort(key=lambda x: (
+        x["earliest_expiry"] == "",
+        x["earliest_expiry"],
+        -x["lot_count"],
+        _fold(x["name"] or x["key"]),
+    ))
+    fefo_filtered = [p for p in fefo_all if p["is_multi_lot"]] if only_multi_lot else fefo_all
+
+    return {
+        "summary": {
+            "total_units": _num(total_units),
+            "total_value": round(total_value, 2),
+            "priced_units": _num(priced_units),
+            "distinct_products": len(fefo_all),
+            "multi_lot_products": multi_lot_products,
+            "total_lot_groups": len(raw_rows),
+            "month_count": len(monthly),
+        },
+        "buckets": buckets,
+        "monthly": monthly,
+        "fefo_products": fefo_filtered,
+    }
+
+
+def _build_operations_report(repo: ReportRepository, sess) -> dict:
+    user_rows = repo.get_user_operation_rows(sess["id"])
+    hourly_rows = repo.get_hourly_operation_rows(sess["id"])
+    gap_rows = repo.get_catalog_gap_rows(sess["id"], sess["stock_import_id"])
+
+    users = []
+    total_scans = total_units = deleted_scans = deleted_units = 0
+    first_dt = last_dt = None
+    first_str = last_str = None
+
+    for r in user_rows:
+        scans = int(r["scans"] or 0)
+        units = _num(r["units"] or 0)
+        del_scans = int(r["deleted_scans"] or 0)
+        del_units = _num(r["deleted_units"] or 0)
+        total_scans += scans
+        total_units += units
+        deleted_scans += del_scans
+        deleted_units += del_units
+
+        u_first = _parse_dt(r["first_scan"])
+        u_last = _parse_dt(r["last_scan"])
+        if u_first and (first_dt is None or u_first < first_dt):
+            first_dt = u_first
+            first_str = r["first_scan"]
+        if u_last and (last_dt is None or u_last > last_dt):
+            last_dt = u_last
+            last_str = r["last_scan"]
+
+        if u_first and u_last:
+            active_min = round(max((u_last - u_first).total_seconds() / 60.0, 0.0), 1)
+            rate_per_min = round(float(units) / max(active_min, 1.0), 1) if scans > 0 else 0.0
+        else:
+            active_min = 0.0
+            rate_per_min = 0.0
+
+        total_attempts = scans + del_scans
+        cancel_rate = round(100.0 * del_scans / total_attempts, 1) if total_attempts else 0.0
+        users.append({
+            "user_id": r["user_id"],
+            "username": r["username"],
+            "full_name": r["full_name"] or "",
+            "role": r["role"],
+            "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+            "scans": scans,
+            "units": units,
+            "distinct_products": int(r["distinct_products"] or 0),
+            "deleted_scans": del_scans,
+            "deleted_units": del_units,
+            "cancel_rate_pct": cancel_rate,
+            "areas": _clean_areas(r["areas"]),
+            "first_scan": r["first_scan"] or "",
+            "last_scan": r["last_scan"] or "",
+            "active_minutes": active_min,
+            "rate_per_min": rate_per_min,
+        })
+
+    hourly = [
+        {
+            "hour_key": r["hour_key"],
+            "label": _format_hour_tr(r["hour_key"]),
+            "scans": int(r["scans"] or 0),
+            "units": _num(r["units"] or 0),
+            "active_users": int(r["active_users"] or 0),
+        }
+        for r in hourly_rows
+    ]
+
+    catalog_gaps = []
+    missing_catalog = missing_name = missing_company = missing_group = missing_price = 0
+    for r in gap_rows:
+        in_catalog = bool(r["catalog_key"])
+        has_name = bool((r["catalog_name"] or "").strip())
+        has_company = bool((r["company"] or "").strip())
+        has_group = bool((r["grp"] or "").strip())
+        has_price = r["price"] is not None
+
+        missing_fields = []
+        if not in_catalog:
+            missing_catalog += 1
+            missing_fields.append("Katalogda Yok")
+        else:
+            if not has_name:
+                missing_name += 1
+                missing_fields.append("Ürün Adı")
+            if not has_company:
+                missing_company += 1
+                missing_fields.append("Firma")
+            if not has_group:
+                missing_group += 1
+                missing_fields.append("Grup")
+            if not has_price:
+                missing_price += 1
+                missing_fields.append("Fiyat")
+
+        catalog_gaps.append({
+            "key": r["key"],
+            "name": (r["stock_name"] or "").strip() or (r["catalog_name"] or "").strip(),
+            "kind": r["kind"],
+            "counted": _num(r["counted"] or 0),
+            "scans": int(r["scans"] or 0),
+            "areas": _clean_areas(r["areas"]),
+            "in_catalog": in_catalog,
+            "has_name": has_name,
+            "has_company": has_company,
+            "has_group": has_group,
+            "has_price": has_price,
+            "missing_fields": missing_fields,
+        })
+
+    if first_dt and last_dt:
+        duration_min = round(max((last_dt - first_dt).total_seconds() / 60.0, 0.0), 1)
+        overall_rate = round(float(total_units) / max(duration_min, 1.0), 1) if total_scans > 0 else 0.0
+    else:
+        duration_min = 0.0
+        overall_rate = 0.0
+
+    return {
+        "summary": {
+            "total_scans": total_scans,
+            "total_units": _num(total_units),
+            "deleted_scans": deleted_scans,
+            "deleted_units": _num(deleted_units),
+            "active_users": sum(1 for u in users if u["scans"] > 0),
+            "active_hours": len(hourly),
+            "first_scan": first_str or "",
+            "last_scan": last_str or "",
+            "duration_minutes": duration_min,
+            "overall_rate_per_min": overall_rate,
+            "incomplete_catalog_count": len(catalog_gaps),
+            "missing_catalog_count": missing_catalog,
+            "missing_name_count": missing_name,
+            "missing_company_count": missing_company,
+            "missing_group_count": missing_group,
+            "missing_price_count": missing_price,
+        },
+        "users": users,
+        "hourly": hourly,
+        "catalog_gaps": catalog_gaps,
+    }
+
+
 class ReportService:
     """Sayım raporlama, kontrol listesi, miat aksiyonu, trend, çift kör ve imza iş kuralları."""
 
@@ -745,6 +1120,41 @@ class ReportService:
         wb.save(buf)
         buf.seek(0)
         return buf
+
+    def export_pdf_protocol(self, sid: int, user_id: int) -> tuple[BytesIO, str]:
+        """Dijital imzalı resmi A4 PDF sayım tutanağını (BytesIO, dosya adı) olarak üretir."""
+        with self._conn() as conn:
+            repo = self._repo_cls(conn)
+            sess = self._require_session(repo, sid)
+            rows = _build_rows(repo, sess)
+            summary = _summarize(rows)
+            record_hash = _compute_session_hash(sess, summary)
+            sig_rows = repo.list_signatures(sid)
+            self._audit_cls(conn).record(user_id, "pdf_tutanak_indirildi", f"oturum={sid}")
+
+        signatures = {
+            r["role_key"]: {
+                "role_key": r["role_key"],
+                "signer_name": r["signer_name"],
+                "signer_title": r["signer_title"] or "",
+                "signature_data": r["signature_data"],
+                "record_hash": r["record_hash"],
+                "hash_valid": r["record_hash"] == record_hash,
+                "signed_at": r["signed_at"],
+            }
+            for r in sig_rows
+        }
+        diff_rows = [r for r in rows if r["status"] in DIFF_STATUSES]
+        diff_rows.sort(
+            key=lambda r: (
+                -abs((r["diff"] * r["price"]) if r.get("price") is not None else 0.0),
+                -abs(r["diff"]),
+                r["key"],
+            )
+        )
+        buf = render_protocol_pdf(sess, summary, diff_rows, signatures, record_hash)
+        fname = f"sayim_tutanagi_{sid}_{now():%Y%m%d_%H%M}.pdf"
+        return buf, fname
 
     def export_its(self, sid: int, fmt: str, user_id: int) -> tuple[BytesIO, str, str]:
         """Oturumdaki karekodları TXT veya CSV dosyası olarak döner."""
@@ -1387,3 +1797,197 @@ class ReportService:
             repo.delete_signature(sid, role_key)
             self._audit_cls(conn).record(user_id, "tutanak_imzasi_silindi", f"oturum={sid} rol={role_key}")
         return role_key
+
+    def get_expiry_analysis(self, sid: int, only_multi_lot: bool = False) -> dict:
+        """SKT yaşlandırma dilimleri, aylık miat takvimi ve FEFO/çoklu LOT raporunu döner."""
+        with self._conn() as conn:
+            repo = self._repo_cls(conn)
+            sess = self._require_session(repo, sid)
+            data = _build_expiry_analysis(repo, sess, only_multi_lot=only_multi_lot)
+        return {
+            "session": {
+                "id": sess["id"],
+                "name": sess["name"],
+                "status": sess["status"],
+                "pharmacy": _pharmacy_info(sess),
+            },
+            **data,
+        }
+
+    def export_expiry_analysis_excel(
+        self, sid: int, only_multi_lot: bool, user_id: int
+    ) -> tuple[BytesIO, str, str]:
+        """SKT yaşlandırma, aylık miat takvimi ve FEFO çoklu LOT raporunu XLSX olarak üretir."""
+        with self._conn() as conn:
+            repo = self._repo_cls(conn)
+            sess = self._require_session(repo, sid)
+            data = _build_expiry_analysis(repo, sess, only_multi_lot=only_multi_lot)
+            self._audit_cls(conn).record(
+                user_id, "miat_fefo_raporu_indirildi", f"oturum={sid}"
+            )
+
+        wb = Workbook()
+        ws_b = wb.active
+        ws_b.title = "SKT Yaşlandırma"
+        _header(
+            ws_b,
+            ["Miat Dilimi", "Ürün Çeşidi", "LOT Grubu", "Toplam Adet", "Pay (%)", "Toplam Tutar (TL)"],
+            [20, 14, 14, 14, 12, 18],
+        )
+        for b in data["buckets"]:
+            _add(ws_b, [b["label"], b["product_count"], b["lot_count"], b["units"], b["pct"], b["value"]])
+        _finish(ws_b)
+
+        ws_m = wb.create_sheet("Aylık Miat Takvimi")
+        _header(
+            ws_m,
+            ["Ay", "Dönem", "Durum", "Ürün Çeşidi", "LOT Grubu", "Toplam Adet", "Toplam Tutar (TL)"],
+            [12, 18, 14, 14, 14, 14, 18],
+        )
+        for m in data["monthly"]:
+            _add(ws_m, [
+                m["month"],
+                m["label"],
+                "Geçmiş" if m["is_expired"] else "Gelecek",
+                m["product_count"],
+                m["lot_count"],
+                m["units"],
+                m["value"],
+            ])
+        _finish(ws_m)
+
+        ws_f = wb.create_sheet("FEFO Çoklu LOT")
+        _header(
+            ws_f,
+            [
+                "Barkod", "Ürün Adı", "Firma", "LOT Sayısı", "FEFO Sıra",
+                "LOT", "SKT", "Kalan Gün", "SKT Durumu", "Adet", "Tutar (TL)", "Raf / Bölge",
+            ],
+            [18, 40, 24, 12, 11, 16, 12, 11, 13, 10, 14, 20],
+        )
+        for p in data["fefo_products"]:
+            for lot in p["lots"]:
+                _add(ws_f, [
+                    p["key"],
+                    p["name"],
+                    p["company"],
+                    p["lot_count"],
+                    lot["fefo_order"],
+                    lot["lot"],
+                    fmt_date_tr(lot["expiry"]),
+                    lot["days_left"],
+                    lot["skt_status"],
+                    lot["qty"],
+                    lot["value"],
+                    lot["areas"],
+                ])
+                ws_f.cell(ws_f.max_row, 1).number_format = "@"
+        _finish(ws_f)
+
+        buf = BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        ts_tag = now().strftime("%Y%m%d_%H%M")
+        return (
+            buf,
+            f"miat_takvimi_fefo_{sid}_{ts_tag}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+    def get_operations_report(self, sid: int) -> dict:
+        """Sayımcı performansı, saatlik yoğunluk ve eksik katalog raporunu döner."""
+        with self._conn() as conn:
+            repo = self._repo_cls(conn)
+            sess = self._require_session(repo, sid)
+            data = _build_operations_report(repo, sess)
+        return {
+            "session": {
+                "id": sess["id"],
+                "name": sess["name"],
+                "status": sess["status"],
+                "created_at": sess["created_at"],
+                "closed_at": sess["closed_at"],
+                "pharmacy": _pharmacy_info(sess),
+            },
+            **data,
+        }
+
+    def export_operations_excel(self, sid: int, user_id: int) -> tuple[BytesIO, str, str]:
+        """Sayım operasyonu ve veri kalitesi raporunu çok sayfalı XLSX olarak üretir."""
+        with self._conn() as conn:
+            repo = self._repo_cls(conn)
+            sess = self._require_session(repo, sid)
+            data = _build_operations_report(repo, sess)
+            self._audit_cls(conn).record(
+                user_id, "operasyon_raporu_indirildi", f"oturum={sid}"
+            )
+
+        wb = Workbook()
+        ws_u = wb.active
+        ws_u.title = "Sayımcı Performansı"
+        _header(
+            ws_u,
+            [
+                "Kullanıcı Adı", "Ad Soyad", "Rol", "Okutma", "Toplam Adet", "Farklı Ürün",
+                "İptal Okutma", "İptal Oranı (%)", "Süre (dk)", "Hız (ad/dk)",
+                "Raflar / Bölgeler", "İlk Okutma", "Son Okutma",
+            ],
+            [16, 24, 12, 10, 12, 12, 12, 14, 11, 12, 26, 20, 20],
+        )
+        for u in data["users"]:
+            _add(ws_u, [
+                u["username"],
+                u["full_name"],
+                u["role_label"],
+                u["scans"],
+                u["units"],
+                u["distinct_products"],
+                u["deleted_scans"],
+                u["cancel_rate_pct"],
+                u["active_minutes"],
+                u["rate_per_min"],
+                u["areas"],
+                fmt_date_tr(u["first_scan"]),
+                fmt_date_tr(u["last_scan"]),
+            ])
+        _finish(ws_u)
+
+        ws_h = wb.create_sheet("Saatlik Yoğunluk")
+        _header(
+            ws_h,
+            ["Saat Dilimi", "Okutma Sayısı", "Toplam Adet", "Aktif Sayımcı"],
+            [20, 16, 16, 16],
+        )
+        for h in data["hourly"]:
+            _add(ws_h, [h["label"], h["scans"], h["units"], h["active_users"]])
+        _finish(ws_h)
+
+        ws_g = wb.create_sheet("Eksik Katalog")
+        _header(
+            ws_g,
+            ["Barkod", "Ürün Adı", "Tür", "Sayılan Adet", "Okutma", "Katalogda Var mı", "Eksik Alanlar", "Raflar"],
+            [18, 40, 10, 13, 10, 16, 28, 22],
+        )
+        for g in data["catalog_gaps"]:
+            _add(ws_g, [
+                g["key"],
+                g["name"],
+                "İlaç" if g["kind"] == "ilac" else "Ürün",
+                g["counted"],
+                g["scans"],
+                "Evet" if g["in_catalog"] else "Hayır",
+                ", ".join(g["missing_fields"]),
+                g["areas"],
+            ])
+            ws_g.cell(ws_g.max_row, 1).number_format = "@"
+        _finish(ws_g)
+
+        buf = BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        ts_tag = now().strftime("%Y%m%d_%H%M")
+        return (
+            buf,
+            f"operasyon_veri_kalitesi_{sid}_{ts_tag}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )

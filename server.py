@@ -48,3 +48,7 @@ def _serve_https(wsgi_app, lan_ips: list[str]) -> None:
         server.start()
     finally:
         server.stop()
+
+
+if __name__ == "__main__":
+    print(build_url("127.0.0.1"))

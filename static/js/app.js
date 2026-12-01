@@ -2,11 +2,11 @@ import { apiFetch, getToken, setToken, setUnauthorizedHandler } from "./api.js";
 import { esc, getTheme, icons, isMuted, openModal, setMuted, toast, toggleTheme } from "./ui.js";
 import * as viewDashboard from "./views/dashboard.js?v=23";
 import * as viewPharmacies from "./views/pharmacies.js?v=23";
-import * as viewScan from "./views/scan.js?v=23";
+import * as viewScan from "./views/scan.js?v=24";
 import * as viewSessions from "./views/sessions.js?v=23";
 import * as viewLive from "./views/live.js?v=23";
 import * as viewStock from "./views/stock.js?v=23";
-import * as viewReport from "./views/report.js?v=23";
+import * as viewReport from "./views/report.js?v=24";
 import * as viewIts from "./views/its.js?v=23";
 import * as viewProducts from "./views/products.js?v=23";
 import * as viewUsers from "./views/users.js?v=23";
@@ -113,6 +113,7 @@ const viewRoot = document.getElementById("view-root");
 const pageSection = document.getElementById("page-section");
 const pageTitle = document.getElementById("page-title");
 const quickScanBtn = document.getElementById("quick-scan-btn");
+const mobileQrBtn = document.getElementById("mobile-qr-btn");
 const soundToggle = document.getElementById("sound-toggle");
 const themeToggle = document.getElementById("theme-toggle");
 const changePwBtn = document.getElementById("change-pw-btn");
@@ -175,6 +176,13 @@ function openCommandPalette() {
         run: () => navigate(item.id),
       };
     }),
+    {
+      id: "act:mobile-qr",
+      label: "Mobil Bağlantı (QR Kod)",
+      hint: "Bağlantı",
+      icon: icons.qr,
+      run: () => openMobileQrModal(),
+    },
     {
       id: "act:theme",
       label: getTheme() === "dark" ? "Açık Temaya Geç" : "Koyu Temaya Geç",
@@ -282,6 +290,86 @@ function showScreen(which) {
 function toggleDrawer(open) {
   sidebar.classList.toggle("open", open);
   sidebarBackdrop.classList.toggle("hidden", !open);
+}
+
+function renderMobileQrButton() {
+  if (!mobileQrBtn) return;
+  mobileQrBtn.setAttribute("aria-label", "Mobil Bağlantı (QR)");
+  mobileQrBtn.setAttribute("title", "Mobil Bağlantı (QR Kod)");
+  mobileQrBtn.innerHTML = `${icons.qr} <span class="btn-label">Mobil QR</span>`;
+}
+
+function openMobileQrModal() {
+  let activeUrl = "";
+  const loadQr = async (box, ip) => {
+    if (!box) return;
+    try {
+      const qs = ip ? `?ip=${encodeURIComponent(ip)}` : "";
+      const data = await apiFetch(`/api/system/mobile-connect${qs}`);
+      activeUrl = data.primary_url || "";
+      const ipButtons = (data.urls || []).length > 1
+        ? `<div class="mobile-qr-ips">${data.urls.map((u) => `
+            <button type="button" class="btn btn-sm ${u.ip === data.primary_ip ? "btn-primary" : "btn-ghost"}" data-qr-ip="${esc(u.ip)}">${esc(u.ip)}</button>
+          `).join("")}</div>`
+        : "";
+      const lanWarn = data.lan_available
+        ? ""
+        : `<div class="alert warn">Yerel ağ (Wi-Fi/Ethernet) IP adresi bulunamadı; yalnızca yerel adres gösteriliyor.</div>`;
+      const httpsNote = data.https_enabled
+        ? `<li><strong>Güvenli değil uyarısını kalıcı kaldırmak için:</strong> Telefonda aşağıdaki <em>Sertifikayı İndir</em> bağlantısına dokunup CA sertifikası olarak yükleyin (Android: <em>Ayarlar → Güvenlik → Sertifika yükle → CA sertifikası</em>; iPhone: <em>Ayarlar → Profil İndirildi → Yükle</em> ve ardından <em>Hakkında → Sertifika Güven Ayarları</em>).</li>`
+        : "";
+      const certBtn = data.ca_cert_url
+        ? `<a class="btn btn-sm btn-outline" href="/sertifika.crt" download="sayim_ca.crt">Güvenli Sertifikayı İndir (sayim_ca.crt)</a>`
+        : "";
+      box.innerHTML = `
+        ${lanWarn}
+        <div class="mobile-qr-frame">
+          <img src="${esc(data.qr_data_uri)}" alt="Mobil bağlantı QR kodu" width="220" height="220">
+        </div>
+        <div class="mobile-qr-url">${esc(activeUrl)}</div>
+        ${ipButtons}
+        ${certBtn}
+        <ol class="mobile-qr-steps">
+          <li>Telefonun bu bilgisayar ile <strong>aynı Wi-Fi ağında</strong> olduğundan emin olun.</li>
+          <li>Telefon kamerasını QR koda tutun ve açılan bağlantıya dokunun.</li>
+          ${httpsNote}
+        </ol>
+      `;
+      box.querySelectorAll("[data-qr-ip]").forEach((btn) => {
+        btn.onclick = () => loadQr(box, btn.dataset.qrIp);
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="alert err">${esc(err.message || "QR kod oluşturulamadı")}</div>`;
+    }
+  };
+
+  openModal({
+    title: "Mobil Bağlantı (QR Kod)",
+    body: `
+      <div id="mobile-qr-box" class="mobile-qr-box">
+        <div class="muted">Ağ adresi ve QR kod hazırlanıyor...</div>
+      </div>
+    `,
+    onMount: (root) => {
+      loadQr(root.querySelector("#mobile-qr-box"), null);
+    },
+    actions: [
+      { label: "Kapat", className: "btn-ghost", onClick: (_, close) => close() },
+      {
+        label: "Adresi Kopyala",
+        className: "btn-primary",
+        onClick: async () => {
+          if (!activeUrl) return;
+          try {
+            await navigator.clipboard.writeText(activeUrl);
+            toast("Bağlantı adresi kopyalandı", "ok");
+          } catch {
+            toast(activeUrl, "info");
+          }
+        },
+      },
+    ],
+  });
 }
 
 function renderSoundButton() {
@@ -467,6 +555,7 @@ async function enterApp(user) {
   roleEl.dataset.role = user.role || "";
 
   renderAccountButtons();
+  renderMobileQrButton();
   renderThemeButton();
   renderSoundButton();
   syncNetworkStatus(false);
@@ -695,6 +784,9 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+if (mobileQrBtn) {
+  mobileQrBtn.onclick = openMobileQrModal;
+}
 soundToggle.onclick = () => {
   setMuted(!isMuted());
   renderSoundButton();
@@ -705,6 +797,7 @@ themeToggle.onclick = () => {
   renderThemeButton();
 };
 renderAccountButtons();
+renderMobileQrButton();
 renderThemeButton();
 
 document.getElementById("menu-toggle").onclick = () => toggleDrawer(true);

@@ -25,7 +25,7 @@ def test_token():
 @login_required("admin", "yetkili")
 def notify_its():
     d = request.get_json(silent=True) or {}
-    return ok(**_service.notify_its(d, g.user["id"]))
+    return ok(**_service.notify_its(d, g.user["id"], g.user["role"]))
 
 
 @bp.post("/lookup-gtins")

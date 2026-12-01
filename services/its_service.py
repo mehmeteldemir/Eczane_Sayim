@@ -1,7 +1,10 @@
 """İTS iletişim, bildirim iletimi, GTIN ad çözümleme ve karekod mutabakatı iş kuralları."""
 import csv
+import hashlib
 import os
 import re
+import threading
+import time
 from io import BytesIO, StringIO
 
 import requests
@@ -12,8 +15,50 @@ import gs1
 from repositories.audit_repository import AuditRepository
 from repositories.its_repository import ItsRepository
 from repositories.product_repository import ProductRepository
-from services.errors import GatewayError, NotFoundError, ValidationError
+from services.errors import ForbiddenError, GatewayError, NotFoundError, ValidationError
 from services.spreadsheet import canonical_gs1
+
+_ITS_TIMEOUT = (5, 25)
+_ITS_TOKEN_CACHE_TTL_SEC = 600.0
+_its_token_lock = threading.Lock()
+_its_token_cache: dict[tuple[str, str, str], tuple[str, float]] = {}
+
+
+def clear_its_token_cache() -> None:
+    """Bellekteki İTS token önbelleğini temizler."""
+    with _its_token_lock:
+        _its_token_cache.clear()
+
+
+def _its_cache_key(base_url: str, username: str, password: str) -> tuple[str, str, str]:
+    pw_digest = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return (base_url, username, pw_digest)
+
+
+def _get_cached_its_token(base_url: str, username: str, password: str) -> str | None:
+    key = _its_cache_key(base_url, username, password)
+    now_mono = time.monotonic()
+    with _its_token_lock:
+        entry = _its_token_cache.get(key)
+        if not entry:
+            return None
+        token, exp = entry
+        if exp <= now_mono:
+            _its_token_cache.pop(key, None)
+            return None
+        return token
+
+
+def _store_cached_its_token(base_url: str, username: str, password: str, token: str) -> None:
+    key = _its_cache_key(base_url, username, password)
+    with _its_token_lock:
+        _its_token_cache[key] = (token, time.monotonic() + _ITS_TOKEN_CACHE_TTL_SEC)
+
+
+def _invalidate_cached_its_token(base_url: str, username: str, password: str) -> None:
+    key = _its_cache_key(base_url, username, password)
+    with _its_token_lock:
+        _its_token_cache.pop(key, None)
 
 _ITS_HEADER_WORDS = frozenset({
     "gtin", "barkod", "karekod", "datamatrix", "seri", "serino", "seri no", "sn",
@@ -91,13 +136,17 @@ def _gateway_error(
     return GatewayError(message, status_code=status_code, **extra)
 
 
-def _fetch_its_token(base_url: str, username: str, password: str) -> str:
+def _fetch_its_token(base_url: str, username: str, password: str, *, use_cache: bool = True) -> str:
+    if use_cache:
+        cached = _get_cached_its_token(base_url, username, password)
+        if cached:
+            return cached
     url = f"{base_url}/token/app/token/"
     try:
         resp = requests.post(
             url,
             json={"username": username, "password": password},
-            timeout=30,
+            timeout=_ITS_TIMEOUT,
         )
     except requests.RequestException as exc:
         raise _gateway_error(503, f"İTS sunucusuna erişilemiyor: {exc}") from exc
@@ -120,13 +169,16 @@ def _fetch_its_token(base_url: str, username: str, password: str) -> str:
     token = data.get("token")
     if not token:
         raise _gateway_error(502, "İTS yanıtında token alanı bulunamadı")
-    return str(token)
+    token_str = str(token)
+    _store_cached_its_token(base_url, username, password, token_str)
+    return token_str
 
 
 def _forward_its_request(
     base_url: str, endpoint: str, username: str, password: str, payload: dict
 ) -> dict:
-    token = _fetch_its_token(base_url, username, password)
+    used_cache = _get_cached_its_token(base_url, username, password) is not None
+    token = _fetch_its_token(base_url, username, password, use_cache=True)
     url = f"{base_url}{endpoint}"
     try:
         resp = requests.post(
@@ -136,8 +188,20 @@ def _forward_its_request(
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
             },
-            timeout=30,
+            timeout=_ITS_TIMEOUT,
         )
+        if resp.status_code in (401, 403) and used_cache:
+            _invalidate_cached_its_token(base_url, username, password)
+            token = _fetch_its_token(base_url, username, password, use_cache=False)
+            resp = requests.post(
+                url,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                timeout=_ITS_TIMEOUT,
+            )
     except requests.RequestException as exc:
         raise _gateway_error(503, f"İTS bildirim iletim hatası: {exc}") from exc
 
@@ -272,7 +336,7 @@ class ItsService:
         """İTS sunucusuna kimlik doğrulama isteği gönderir."""
         env_label, base_url = _resolve_env(data.get("environment"))
         username, password = _validate_credentials(data)
-        token = _fetch_its_token(base_url, username, password)
+        token = _fetch_its_token(base_url, username, password, use_cache=False)
         with self._conn() as conn:
             self._audit_cls(conn).record(
                 user_id, "its_token_test", f"ortam={env_label} kullanici={username}"
@@ -284,9 +348,11 @@ class ItsService:
             "environment": env_label,
         }
 
-    def notify_its(self, data: dict, user_id: int) -> dict:
+    def notify_its(self, data: dict, user_id: int, user_role: str = "admin") -> dict:
         """İTS bildirim uç noktasına JSON payload iletir."""
         env_label, base_url = _resolve_env(data.get("environment"))
+        if env_label == "live" and user_role != "admin":
+            raise ForbiddenError("Canlı İTS ortamına bildirim göndermek için yönetici yetkisi gerekir")
         username, password = _validate_credentials(data)
         endpoint = _resolve_endpoint(data.get("endpoint"))
         payload = data.get("payload")

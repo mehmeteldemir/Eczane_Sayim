@@ -37,6 +37,9 @@ def env(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(config, "CONFIG_FILE", str(cfg_path))
     monkeypatch.setattr(config, "SHOW_STOCK_TO_COUNTER", False)
     monkeypatch.setattr(config, "REQUIRE_DATAMATRIX_FOR_DRUGS", True)
+    monkeypatch.setattr(config, "AUTO_INTERNET_LOOKUP", False)
+    from services.barcode_lookup_service import reset_lookup_cache
+    reset_lookup_cache()
     monkeypatch.setattr(config, "EXPIRED_POLICY", "uyar")
     monkeypatch.setattr(config, "EXPIRY_WARN_DAYS", 90)
     monkeypatch.setattr(config, "MAX_QTY_PER_SCAN", 999)
@@ -46,6 +49,10 @@ def env(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(config, "STOCK_DUP_POLICY", "topla")
     monkeypatch.setattr(config, "ALLOW_NEGATIVE_STOCK", False)
     monkeypatch.setattr(config, "BACKUP_KEEP", 3)
+    monkeypatch.setattr(config, "AUTO_BACKUP_HOURS", 0)
+    monkeypatch.setattr(config, "AUTO_BACKUP_MODE", "interval")
+    monkeypatch.setattr(config, "BACKUP_SYNC_DIR", "")
+    monkeypatch.setattr(config, "BACKUP_SYNC_KEEP", 14)
     monkeypatch.setattr(config, "EXPORT_DETAIL_SHEET", True)
     flask_app.reset_login_rate_limiter()
 
@@ -3195,4 +3202,340 @@ def test_delete_user_and_backup_and_audit_search(env):
 
     # Clean up session created in this test
     assert c.delete(f"/api/sessions/{sid}", headers=_auth(t)).status_code == 200
+
+
+def test_report_expiry_analysis_and_fefo_export(env):
+    from datetime import date, timedelta
+    from openpyxl import load_workbook
+
+    c, t = env["client"], env["admin_token"]
+    s_res = c.post(
+        "/api/sessions",
+        headers=_auth(t),
+        json={"pharmacy_id": env["pharmacy_id"], "name": "Miat ve FEFO Test"},
+    )
+    assert s_res.status_code == 201
+    sid = s_res.get_json()["id"]
+
+    gtin_multi = "08699546010011"
+    gtin_single = "08699546010028"
+    for bc, name, price in [
+        (gtin_multi, "Çoklu Lot İlaç", 100.0),
+        (gtin_single, "Tek Lot İlaç", 50.0),
+    ]:
+        r = c.post(
+            "/api/products",
+            headers=_auth(t),
+            json={"barcode": bc, "name": name, "kind": "ilac", "company": "Test Pharma", "grp": "Antibiyotik", "price": price},
+        )
+        assert r.status_code in (200, 201), r.get_json()
+
+    today = date.today()
+    exp_past = (today - timedelta(days=15)).strftime("%y%m%d")
+    exp_near = (today + timedelta(days=45)).strftime("%y%m%d")
+    exp_far = (today + timedelta(days=420)).strftime("%y%m%d")
+
+    scans = [
+        (f"01{gtin_multi}21SER001\x1d17{exp_near}10LOTB", "Raf-B"),
+        (f"01{gtin_multi}21SER002\x1d17{exp_past}10LOTA", "Raf-A"),
+        (f"01{gtin_single}21SER003\x1d17{exp_far}10LOTC", "Raf-C"),
+    ]
+    for raw_code, area in scans:
+        sc = c.post(
+            f"/api/sessions/{sid}/scan",
+            headers=_auth(t),
+            json={"raw": raw_code, "area": area},
+        )
+        assert sc.status_code == 200 and sc.get_json()["ok"] is True, sc.get_json()
+
+    res = c.get(f"/api/sessions/{sid}/report/expiry-analysis", headers=_auth(t))
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["ok"] is True
+    assert data["summary"]["total_units"] == 3
+    assert data["summary"]["multi_lot_products"] == 1
+    assert data["summary"]["total_value"] == 250.0
+
+    b_map = {b["code"]: b for b in data["buckets"]}
+    assert b_map["expired"]["units"] == 1
+    assert b_map["d31_90"]["units"] == 1
+    assert b_map["m12_plus"]["units"] == 1
+    assert len(data["monthly"]) >= 2
+
+    # FEFO order: earliest expiry first (LOTA before LOTB)
+    multi_entry = next(p for p in data["fefo_products"] if p["key"] == gtin_multi)
+    assert multi_entry["lot_count"] == 2
+    assert multi_entry["lots"][0]["lot"] == "LOTA"
+    assert multi_entry["lots"][0]["fefo_order"] == 1
+    assert multi_entry["lots"][1]["lot"] == "LOTB"
+    assert multi_entry["lots"][1]["fefo_order"] == 2
+
+    # only_multi_lot filter returns only gtin_multi
+    res_m = c.get(f"/api/sessions/{sid}/report/expiry-analysis?only_multi_lot=1", headers=_auth(t))
+    assert res_m.status_code == 200
+    fefo_only = res_m.get_json()["fefo_products"]
+    assert len(fefo_only) == 1
+    assert fefo_only[0]["key"] == gtin_multi
+
+    # Excel export check
+    xl = c.get(f"/api/sessions/{sid}/report/export-expiry-analysis", headers=_auth(t))
+    assert xl.status_code == 200
+    wb = load_workbook(io.BytesIO(xl.data))
+    assert wb.sheetnames == ["SKT Yaşlandırma", "Aylık Miat Takvimi", "FEFO Çoklu LOT"]
+    assert wb["FEFO Çoklu LOT"].max_row == 4  # header + 3 lot rows
+
+
+def test_report_operations_and_catalog_gaps_export(env):
+    from openpyxl import load_workbook
+
+    c, t = env["client"], env["admin_token"]
+    s_res = c.post(
+        "/api/sessions",
+        headers=_auth(t),
+        json={"pharmacy_id": env["pharmacy_id"], "name": "Operasyon ve Katalog Test"},
+    )
+    assert s_res.status_code == 201
+    sid = s_res.get_json()["id"]
+
+    # Complete product
+    r_full = c.post(
+        "/api/products",
+        headers=_auth(t),
+        json={"barcode": "8690001110001", "name": "Tam Ürün", "kind": "urun", "company": "Tam Firma", "grp": "Dermokozmetik", "price": 75.0},
+    )
+    assert r_full.status_code in (200, 201), r_full.get_json()
+    k_full = r_full.get_json()["product"]["key"]
+    # Partial product (missing company & price)
+    r_part = c.post(
+        "/api/products",
+        headers=_auth(t),
+        json={"barcode": "8690001110002", "name": "Eksik Ürün", "kind": "urun", "grp": "OTC"},
+    )
+    assert r_part.status_code in (200, 201), r_part.get_json()
+    k_part = r_part.get_json()["product"]["key"]
+
+    sc1 = c.post(f"/api/sessions/{sid}/scan", headers=_auth(t), json={"raw": "8690001110001", "qty": 3, "area": "Raf-1"})
+    assert sc1.status_code == 200 and sc1.get_json()["ok"] is True, sc1.get_json()
+    sc2 = c.post(f"/api/sessions/{sid}/scan", headers=_auth(t), json={"raw": "8690001110002", "qty": 2, "area": "Raf-2"})
+    assert sc2.status_code == 200 and sc2.get_json()["ok"] is True, sc2.get_json()
+    sc3 = c.post(f"/api/sessions/{sid}/scan", headers=_auth(t), json={"raw": "8690001119999", "qty": 4, "area": "Raf-3"})
+    assert sc3.status_code == 200 and sc3.get_json()["ok"] is True, sc3.get_json()
+    k_uncat = sc3.get_json()["item"]["key"]
+    sc_del = c.post(f"/api/sessions/{sid}/scan", headers=_auth(t), json={"raw": "8690001110001", "qty": 1, "area": "Raf-1"})
+    assert sc_del.status_code == 200 and sc_del.get_json()["ok"] is True, sc_del.get_json()
+    del_id = sc_del.get_json()["item"]["id"]
+    assert c.delete(f"/api/sessions/{sid}/items/{del_id}", headers=_auth(t)).status_code == 200
+
+    res = c.get(f"/api/sessions/{sid}/report/operations", headers=_auth(t))
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["ok"] is True
+    assert data["summary"]["total_scans"] == 3
+    assert data["summary"]["total_units"] == 9
+    assert data["summary"]["deleted_scans"] == 1
+    assert data["summary"]["active_users"] == 1
+    assert data["summary"]["incomplete_catalog_count"] == 2
+    assert data["summary"]["missing_name_count"] == 1
+    assert data["summary"]["missing_company_count"] == 2
+    assert data["summary"]["missing_group_count"] == 1
+    assert data["summary"]["missing_price_count"] == 2
+
+    assert len(data["users"]) == 1
+    assert data["users"][0]["deleted_scans"] == 1
+    assert "Raf-1" in data["users"][0]["areas"]
+    assert len(data["hourly"]) >= 1
+
+    gap_map = {g["key"]: g for g in data["catalog_gaps"]}
+    assert k_full not in gap_map
+    assert "Ürün Adı" in gap_map[k_uncat]["missing_fields"]
+    assert "Fiyat" in gap_map[k_uncat]["missing_fields"]
+    assert gap_map[k_part]["in_catalog"] is True
+    assert "Firma" in gap_map[k_part]["missing_fields"]
+    assert "Fiyat" in gap_map[k_part]["missing_fields"]
+
+    # Excel export check
+    xl = c.get(f"/api/sessions/{sid}/report/export-operations", headers=_auth(t))
+    assert xl.status_code == 200
+    wb = load_workbook(io.BytesIO(xl.data))
+    assert wb.sheetnames == ["Sayımcı Performansı", "Saatlik Yoğunluk", "Eksik Katalog"]
+    assert wb["Eksik Katalog"].max_row == 3  # header + 2 gap rows
+
+
+def test_even_hours_scheduled_backup_and_google_drive_sync(env, tmp_path):
+    from datetime import datetime
+
+    from services.system_service import next_scheduled_backup_at
+
+    c = env["client"]
+    at = env["admin_token"]
+    _, yt = _create_user_and_login(c, at, "sync_yetkili", "yetkili")
+
+    drive_dir = tmp_path / "GoogleDrive" / "SayimYedekleri"
+
+    # RBAC: sadece admin erişebilir
+    assert c.get("/api/backups/sync-status", headers=_auth(yt)).status_code == 403
+    assert c.post("/api/backups/sync-test", headers=_auth(yt), json={"backup_sync_dir": str(drive_dir)}).status_code == 403
+
+    # Boş yol testinde 400
+    assert c.post("/api/backups/sync-test", headers=_auth(at), json={"backup_sync_dir": ""}).status_code == 400
+
+    # Geçerli Google Drive klasörü testi klasörü oluşturur ve yazılabilir olduğunu doğrular
+    test_res = c.post("/api/backups/sync-test", headers=_auth(at), json={"backup_sync_dir": str(drive_dir)})
+    assert test_res.status_code == 200 and test_res.get_json()["writable"] is True
+
+    # Ayarları çift saatler + Google Drive klasörü + 2 adet saklama olarak kaydet
+    upd = c.patch(
+        "/api/settings",
+        headers=_auth(at),
+        json={
+            "auto_backup_mode": "even_hours",
+            "backup_sync_dir": str(drive_dir),
+            "backup_sync_keep": 2,
+        },
+    )
+    assert upd.status_code == 200
+    sdata = upd.get_json()["settings"]
+    assert sdata["auto_backup_mode"] == "even_hours"
+    assert sdata["backup_sync_dir"] == str(drive_dir)
+    assert sdata["backup_sync_keep"] == 2
+
+    # Tek saatte (21:15) çift saat zamanlaması yedek almamalı
+    odd_dt = datetime(2026, 11, 30, 21, 15, 0)
+    assert flask_app.run_scheduled_backup_if_due(now_dt=odd_dt) is None
+    assert next_scheduled_backup_at(now_dt=odd_dt) == "2026-11-30 22:00:00"
+
+    # Çift saatte (22:00:10) yedek almalı ve Google Drive klasörüne kopyalamalı
+    even_1 = datetime(2026, 11, 30, 22, 0, 10)
+    res1 = flask_app.run_scheduled_backup_if_due(now_dt=even_1)
+    assert res1 is not None and res1["integrity_ok"] is True
+    assert res1["sync"]["enabled"] is True and res1["sync"]["synced"] is True
+    assert os.path.isfile(os.path.join(drive_dir, res1["filename"]))
+
+    # Aynı çift saat diliminde (22:45) ikinci kez yedek almamalı
+    assert flask_app.run_scheduled_backup_if_due(now_dt=datetime(2026, 11, 30, 22, 45, 0)) is None
+
+    # Sonraki çift saatlerde (00:00 ve 02:00) yeni yedekler almalı; Drive'da en fazla 2 yedek kalmalı
+    res2 = flask_app.run_scheduled_backup_if_due(now_dt=datetime(2026, 12, 1, 0, 0, 15))
+    res3 = flask_app.run_scheduled_backup_if_due(now_dt=datetime(2026, 12, 1, 2, 0, 15))
+    assert res2 is not None and res2["sync"]["synced"] is True
+    assert res3 is not None and res3["sync"]["synced"] is True
+
+    drive_files = sorted(f for f in os.listdir(drive_dir) if f.endswith(".db"))
+    assert len(drive_files) == 2
+    assert res1["filename"] not in drive_files
+    assert res2["filename"] in drive_files and res3["filename"] in drive_files
+
+    # Senkron durum uç noktası doğru sayıyı ve yazılabilirliği dönmeli
+    status_res = c.get("/api/backups/sync-status", headers=_auth(at))
+    assert status_res.status_code == 200
+    st = status_res.get_json()["sync"]
+    assert st["enabled"] is True
+    assert st["dir_writable"] is True
+    assert st["synced_count"] == 2
+    assert st["latest_synced"]["filename"] == res3["filename"]
+
+
+def test_internet_barcode_lookup_and_auto_register(env, monkeypatch):
+    import time
+    import requests
+    from services import barcode_lookup_service as bls
+
+    c = env["client"]
+    at = env["admin_token"]
+    _, st = _create_user_and_login(c, at, "net_sayimci", "sayimci")
+
+    # RBAC ve boş barkod doğrulaması
+    assert c.post("/api/products/lookup-internet", headers=_auth(st), json={"barcode": "8699525090010"}).status_code == 403
+    assert c.post("/api/products/lookup-internet", headers=_auth(at), json={"barcode": ""}).status_code == 400
+
+    class FakeResp:
+        def __init__(self, status_code=200, url="", text="", json_data=None):
+            self.status_code = status_code
+            self.url = url
+            self.text = text
+            self._json = json_data
+
+        def json(self):
+            return self._json
+
+    drug_html = (
+        '<html><body><h1>Valtan-a 5 mg/160 mg 28 Film Tablet</h1>'
+        '<p>Kırmızı reçete ile satılır. Soğuk zincir 2-8°C saklanmalıdır.</p>'
+        '<script type="application/ld+json">'
+        '{"@context":"https://schema.org","@graph":['
+        '{"@type":"Substance","name":"Valtan-a 5 mg/160 mg 28 Film Tablet","manufacturer":{"name":"Demo İlaç A.Ş."}},'
+        '{"@type":"BreadcrumbList","itemListElement":['
+        '{"position":1,"name":"Ana sayfa"},{"position":2,"name":"Kalp Damar Sistemi"}]}'
+        ']}</script></body></html>'
+    )
+
+    def fake_get(url, **kwargs):
+        if "ilacprospektusu.com" in url and "8699525090010" in url:
+            return FakeResp(200, url="https://www.ilacprospektusu.com/ilac/55/valtan-a", text=drug_html)
+        if "openbeautyfacts.org" in url and "3337872411991" in url:
+            return FakeResp(
+                200,
+                url=url,
+                json_data={
+                    "status": 1,
+                    "product": {
+                        "product_name_tr": "Effaclar Temizleme Jeli 400 ml",
+                        "brands": "La Roche-Posay",
+                        "categories": "Dermokozmetik, Yüz Temizleme",
+                    },
+                },
+            )
+        return FakeResp(404, url=url, text="", json_data={"status": 0})
+
+    monkeypatch.setattr(requests, "get", fake_get)
+
+    # 1) API üzerinden Türkiye ilacı arama ve kataloğa otomatik kaydetme
+    res_drug = c.post(
+        "/api/products/lookup-internet",
+        headers=_auth(at),
+        json={"barcode": "8699525090010", "save": True},
+    )
+    assert res_drug.status_code == 200
+    dj = res_drug.get_json()
+    assert dj["found"] is True and dj["saved"] is True
+    assert dj["source"] == "ilacprospektusu"
+    assert dj["product"]["key"] == "08699525090010"
+    assert dj["product"]["name"] == "Valtan-a 5 mg/160 mg 28 Film Tablet"
+    assert dj["product"]["kind"] == "ilac"
+    assert dj["product"]["company"] == "Demo İlaç A.Ş."
+    assert dj["product"]["grp"] == "Kalp Damar Sistemi"
+    assert dj["product"]["reg_type"] == "kirmizi"
+    assert dj["product"]["cold_chain"] is True
+
+    # 2) Sayım sırasında katalogda olmayan dermokozmetik okutulunca arka planda otomatik bulup kaydetmeli
+    monkeypatch.setattr(config, "AUTO_INTERNET_LOOKUP", True)
+    bls.reset_lookup_cache()
+    sess_res = c.post(
+        "/api/sessions",
+        headers=_auth(at),
+        json={"name": "İnternet Lookup Oturumu", "pharmacy_id": env["pharmacy_id"]},
+    )
+    assert sess_res.status_code == 201
+    sid = sess_res.get_json()["id"]
+    sc = c.post(f"/api/sessions/{sid}/scan", headers=_auth(at), json={"raw": "3337872411991", "qty": 1})
+    assert sc.status_code == 200 and sc.get_json()["ok"] is True
+
+    # Arka plan iş parçacığının kataloğu güncellemesini bekle
+    found_in_db = None
+    for _ in range(40):
+        with db.get_conn() as conn:
+            row = conn.execute("SELECT * FROM products WHERE key = ?", ("03337872411991",)).fetchone()
+            if row and row["name"]:
+                found_in_db = dict(row)
+                break
+        time.sleep(0.05)
+
+    assert found_in_db is not None
+    assert found_in_db["name"] == "Effaclar Temizleme Jeli 400 ml"
+    assert found_in_db["company"] == "La Roche-Posay"
+    assert found_in_db["grp"] == "Dermokozmetik"
+    assert found_in_db["kind"] == "urun"
+
+
+
 

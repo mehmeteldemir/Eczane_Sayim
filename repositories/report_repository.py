@@ -360,3 +360,79 @@ class ReportRepository:
             "DELETE FROM session_signatures WHERE session_id=? AND role_key=?",
             (sid, role_key),
         )
+
+    def get_expiry_lot_detail_rows(self, sid: int, imp_id):
+        """Miat yaşlandırma ve FEFO raporu için LOT/SKT bazlı detaylı satırları döner."""
+        return self._connection.execute(
+            "SELECT ci.key, COALESCE(NULLIF(si.name, ''), p.name) AS name, "
+            "p.company, p.price, p.reg_type, p.cold_chain, "
+            "ci.lot, ci.expiry, SUM(ci.qty) AS qty, "
+            "GROUP_CONCAT(DISTINCT NULLIF(TRIM(ci.area), '')) AS areas "
+            "FROM count_items ci "
+            "LEFT JOIN products p ON p.key = ci.key "
+            "LEFT JOIN stock_items si ON si.key = ci.key AND si.import_id = ? "
+            "WHERE ci.session_id=? AND ci.deleted=0 "
+            "AND (ci.kind='ilac' OR ci.expiry IS NOT NULL OR ci.lot IS NOT NULL) "
+            "GROUP BY ci.key, ci.lot, ci.expiry "
+            "ORDER BY (ci.expiry IS NULL), ci.expiry, name, ci.lot",
+            (imp_id, sid),
+        ).fetchall()
+
+    def get_user_operation_rows(self, sid: int):
+        """Oturumdaki kullanıcı bazlı sayım, hız ve iptal metriklerini döner."""
+        return self._connection.execute(
+            "SELECT u.id AS user_id, u.username, u.full_name, u.role, "
+            "SUM(CASE WHEN ci.deleted=0 THEN 1 ELSE 0 END) AS scans, "
+            "COALESCE(SUM(CASE WHEN ci.deleted=0 THEN ci.qty ELSE 0 END), 0) AS units, "
+            "COUNT(DISTINCT CASE WHEN ci.deleted=0 THEN ci.key END) AS distinct_products, "
+            "SUM(CASE WHEN ci.deleted=1 THEN 1 ELSE 0 END) AS deleted_scans, "
+            "COALESCE(SUM(CASE WHEN ci.deleted=1 THEN ci.qty ELSE 0 END), 0) AS deleted_units, "
+            "MIN(CASE WHEN ci.deleted=0 THEN ci.created_at END) AS first_scan, "
+            "MAX(CASE WHEN ci.deleted=0 THEN ci.created_at END) AS last_scan, "
+            "GROUP_CONCAT(DISTINCT CASE WHEN ci.deleted=0 THEN NULLIF(TRIM(ci.area), '') END) AS areas "
+            "FROM count_items ci "
+            "JOIN users u ON u.id = ci.user_id "
+            "WHERE ci.session_id=? "
+            "GROUP BY u.id, u.username, u.full_name, u.role "
+            "ORDER BY units DESC, scans DESC, u.username",
+            (sid,),
+        ).fetchall()
+
+    def get_hourly_operation_rows(self, sid: int):
+        """Oturumdaki saatlik okutma, kutu adedi ve aktif kullanıcı dağılımını döner."""
+        return self._connection.execute(
+            "SELECT substr(ci.created_at, 1, 13) AS hour_key, "
+            "COUNT(*) AS scans, "
+            "COALESCE(SUM(ci.qty), 0) AS units, "
+            "COUNT(DISTINCT ci.user_id) AS active_users "
+            "FROM count_items ci "
+            "WHERE ci.session_id=? AND ci.deleted=0 "
+            "GROUP BY substr(ci.created_at, 1, 13) "
+            "ORDER BY hour_key",
+            (sid,),
+        ).fetchall()
+
+    def get_catalog_gap_rows(self, sid: int, imp_id):
+        """Sayımda okutulan ancak katalog bilgileri eksik kalan ürünleri döner."""
+        return self._connection.execute(
+            "SELECT ci.key, p.key AS catalog_key, p.name AS catalog_name, "
+            "si.name AS stock_name, "
+            "CASE WHEN SUM(CASE WHEN ci.kind='ilac' THEN 1 ELSE 0 END) > 0 "
+            "     OR COALESCE(p.kind, '') = 'ilac' THEN 'ilac' ELSE 'urun' END AS kind, "
+            "p.company, p.grp, p.price, "
+            "COALESCE(SUM(ci.qty), 0) AS counted, "
+            "COUNT(*) AS scans, "
+            "GROUP_CONCAT(DISTINCT NULLIF(TRIM(ci.area), '')) AS areas "
+            "FROM count_items ci "
+            "LEFT JOIN products p ON p.key = ci.key "
+            "LEFT JOIN stock_items si ON si.import_id = ? AND si.key = ci.key "
+            "WHERE ci.session_id=? AND ci.deleted=0 "
+            "GROUP BY ci.key "
+            "HAVING p.key IS NULL "
+            "   OR TRIM(COALESCE(p.name, '')) = '' "
+            "   OR TRIM(COALESCE(p.company, '')) = '' "
+            "   OR TRIM(COALESCE(p.grp, '')) = '' "
+            "   OR p.price IS NULL "
+            "ORDER BY (p.key IS NOT NULL), counted DESC, ci.key",
+            (imp_id, sid),
+        ).fetchall()

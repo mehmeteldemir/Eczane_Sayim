@@ -2,6 +2,8 @@
 from flask import Blueprint, g, request, send_file
 
 from common import login_required, now, ok
+from services.barcode_lookup_service import lookup_and_register_barcode
+from services.errors import ValidationError
 from services.product_service import ProductService
 
 bp = Blueprint("products", __name__, url_prefix="/api/products")
@@ -32,6 +34,28 @@ def list_products():
 def create_product():
     d = request.get_json(silent=True) or {}
     return ok(product=_service.create_product(d, g.user["id"])), 201
+
+
+@bp.post("/lookup-internet")
+@login_required("admin", "yetkili")
+def lookup_internet_product():
+    d = request.get_json(silent=True) or {}
+    barcode = str(d.get("barcode") or "").strip()
+    if not barcode:
+        raise ValidationError("Aranacak barkod boş olamaz")
+    kind_hint = str(d.get("kind") or "").strip().lower() or None
+    if kind_hint not in (None, "ilac", "urun"):
+        kind_hint = None
+    save_to_catalog = bool(d.get("save", True))
+    overwrite = bool(d.get("overwrite", False))
+    res = lookup_and_register_barcode(
+        barcode,
+        kind_hint=kind_hint,
+        user_id=g.user["id"],
+        save_to_catalog=save_to_catalog,
+        overwrite_existing=overwrite,
+    )
+    return ok(**res)
 
 
 @bp.patch("/<path:key>")

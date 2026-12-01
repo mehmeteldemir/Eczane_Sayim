@@ -74,9 +74,12 @@ export async function render(container, ctx) {
       title: "Yeni Ürün Ekle",
       body: `
         <div class="form-row">
-          <div class="field" style="flex:1;">
+          <div class="field" style="flex:2;">
             <label for="new-prod-bc">Ana Barkod / GTIN *</label>
-            <input id="new-prod-bc" type="text" class="mono" placeholder="ör. 8699546010011" required>
+            <div style="display:flex;gap:6px;">
+              <input id="new-prod-bc" type="text" class="mono" placeholder="ör. 8699546010011" required style="flex:1;">
+              <button id="new-prod-net-btn" type="button" class="btn btn-outline btn-sm" style="white-space:nowrap;">İnternetten Getir</button>
+            </div>
           </div>
           <div class="field" style="flex:1;">
             <label for="new-prod-kind">Ürün Türü</label>
@@ -125,6 +128,41 @@ export async function render(container, ctx) {
       onMount: (root) => {
         const bc = root.querySelector("#new-prod-bc");
         if (bc) setTimeout(() => bc.focus(), 20);
+        const netBtn = root.querySelector("#new-prod-net-btn");
+        if (netBtn) {
+          netBtn.onclick = async () => {
+            const code = (bc ? bc.value : "").trim();
+            if (!code) {
+              toast("Önce aranacak barkodu girin", "error");
+              return;
+            }
+            netBtn.disabled = true;
+            netBtn.textContent = "Aranıyor…";
+            try {
+              const res = await apiFetch("/api/products/lookup-internet", {
+                method: "POST",
+                body: { barcode: code, save: false },
+              });
+              if (!res.found || !res.product) {
+                toast("İnternet kaynaklarında eşleşen ürün bulunamadı", "warn");
+              } else {
+                const p = res.product;
+                root.querySelector("#new-prod-name").value = p.name || "";
+                root.querySelector("#new-prod-kind").value = p.kind || "urun";
+                root.querySelector("#new-prod-company").value = p.company || "";
+                root.querySelector("#new-prod-grp").value = p.grp || "";
+                root.querySelector("#new-prod-reg").value = p.reg_type || "normal";
+                root.querySelector("#new-prod-cold").checked = Boolean(p.cold_chain);
+                toast(`Bulundu (${res.source}): ${p.name}`, "ok", 4000);
+              }
+            } catch (e) {
+              toast(e.message, "error");
+            } finally {
+              netBtn.disabled = false;
+              netBtn.textContent = "İnternetten Getir";
+            }
+          };
+        }
       },
       actions: [
         { label: "Vazgeç", className: "btn-ghost", onClick: (_, close) => close() },

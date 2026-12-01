@@ -1,7 +1,7 @@
 """Sayım oturumları, kullanıcı atamaları, raflar ve oturum birleştirme iş kuralları."""
 import db
 import events
-from common import now_str
+from core_time import now_str
 from repositories.audit_repository import AuditRepository
 from repositories.session_repository import SessionRepository
 from services.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
@@ -10,21 +10,21 @@ STATUSES = ("acik", "kilitli", "kapali")
 ZONE_STATUSES = ("bekliyor", "sayiliyor", "tamamlandi")
 
 
-def can_see_session(conn, sid: int, user: dict, status: str | None = None) -> bool:
+def can_see_session(conn, sid: int, user: dict, status: str | None = None, repo=None) -> bool:
     """Kullanıcının belirtilen oturumu görüp göremeyeceğini belirler."""
     if user["role"] != "sayimci":
         return True
-    repo = SessionRepository(conn)
+    session_repo = repo if repo is not None else SessionRepository(conn)
     if status is None:
-        row = repo.get_status(sid)
+        row = session_repo.get_status(sid)
         if not row:
             return False
         status = row["status"]
     if status == "kapali":
         return False
-    if repo.count_assigned_users(sid) == 0:
+    if session_repo.count_assigned_users(sid) == 0:
         return True
-    return repo.is_user_assigned(sid, user["id"])
+    return session_repo.is_user_assigned(sid, user["id"])
 
 
 def zones_of(conn, sid: int) -> list[dict]:
@@ -379,13 +379,11 @@ class SessionService:
             self._audit_cls(conn).record(user_id, "bolge_silindi", f"oturum={sid} {z['name']}")
             return repo.get_zones_with_stats(sid)
 
-    def merge_sessions(self, sid: int, data: dict, user: dict) -> dict:
-        """Kaynak oturumlardaki okutma ve rafları hedef oturumda birleştirir."""
-        raw_sources = data.get("source_session_ids")
+    @staticmethod
+    def _parse_source_session_ids(raw_sources, target_sid: int) -> list[int]:
         if not isinstance(raw_sources, list) or not raw_sources:
             raise ValidationError("Birleştirilecek en az bir kaynak oturum seçmelisiniz")
-
-        src_ids = []
+        src_ids: list[int] = []
         for raw_id in raw_sources:
             if isinstance(raw_id, bool):
                 raise ValidationError("Geçersiz oturum kimliği")
@@ -393,99 +391,118 @@ class SessionService:
                 parsed_id = int(raw_id)
             except (TypeError, ValueError):
                 raise ValidationError("Geçersiz oturum kimliği")
-            if parsed_id == sid:
+            if parsed_id == target_sid:
                 raise ValidationError("Hedef oturum kendisiyle birleştirilemez")
             if parsed_id not in src_ids:
                 src_ids.append(parsed_id)
+        return src_ids
 
+    @staticmethod
+    def _validate_merge_targets(repo, sid: int, src_ids: list[int], user: dict) -> None:
+        target = repo.get_by_id(sid)
+        if not target:
+            raise NotFoundError("Hedef oturum bulunamadı")
+        if target["status"] == "kapali" and user["role"] != "admin":
+            raise ForbiddenError("Kapalı oturuma birleştirme yapmak için yönetici yetkisi gerekir")
+
+        src_rows = repo.get_by_ids(src_ids)
+        src_map = {r["id"]: r for r in src_rows}
+        missing = [x for x in src_ids if x not in src_map]
+        if missing:
+            raise NotFoundError(f"Kaynak oturum bulunamadı: #{missing[0]}")
+
+        for s_id in src_ids:
+            sr = src_map[s_id]
+            if (
+                target["pharmacy_id"] is not None
+                and sr["pharmacy_id"] is not None
+                and target["pharmacy_id"] != sr["pharmacy_id"]
+            ):
+                raise ConflictError(
+                    f"#{s_id} ({sr['name']}) farklı bir eczaneye ait olduğu için birleştirilemez"
+                )
+
+    @staticmethod
+    def _collect_merge_rows(sid: int, src_items, seen_serials: set) -> tuple[list[tuple], int, int]:
+        to_insert: list[tuple] = []
+        merged_units = 0
+        dup_serials = 0
+        for it in src_items:
+            if it["serial"] is not None:
+                pair = (it["key"], it["serial"])
+                if pair in seen_serials:
+                    dup_serials += 1
+                    continue
+                seen_serials.add(pair)
+            merged_units += it["qty"]
+            to_insert.append((
+                sid, it["user_id"], it["key"], it["kind"], it["serial"],
+                it["lot"], it["expiry"], it["qty"], it["raw"], it["area"],
+                None, it["created_at"],
+            ))
+        return to_insert, merged_units, dup_serials
+
+    def _merge_zones(self, repo, sid: int, src_ids: list[int]) -> None:
+        existing_zones = {r["name"].casefold() for r in repo.get_zones_raw(sid)}
+        next_order = repo.get_max_zone_sort_order(sid)
+        for zr in repo.get_source_zones(src_ids):
+            cf = zr["name"].casefold()
+            if cf in existing_zones:
+                continue
+            existing_zones.add(cf)
+            z_status = "sayiliyor" if zr["status"] in ("sayiliyor", "tamamlandi") else "bekliyor"
+            repo.insert_zone(sid, zr["name"], next_order, status=z_status)
+            next_order += 1
+
+    def merge_sessions(self, sid: int, data: dict, user: dict) -> dict:
+        """Kaynak oturumlardaki okutma ve rafları hedef oturumda birleştirir."""
+        src_ids = self._parse_source_session_ids(data.get("source_session_ids"), sid)
         dry_run = bool(data.get("dry_run"))
         close_sources = data.get("close_sources", True) is not False
 
+        with self._conn() as ro_conn:
+            ro_repo = self._repo_cls(ro_conn)
+            self._validate_merge_targets(ro_repo, sid, src_ids, user)
+            seen_serials = ro_repo.get_active_serials(sid)
+            src_items = ro_repo.get_items_for_sessions(src_ids)
+
+        to_insert, merged_units, dup_serials = self._collect_merge_rows(sid, src_items, seen_serials)
+        summary = {
+            "dry_run": dry_run,
+            "target_id": sid,
+            "source_ids": src_ids,
+            "merged_scans": len(to_insert),
+            "merged_units": merged_units,
+            "duplicate_serials_skipped": dup_serials,
+        }
+        if dry_run:
+            return summary
+
         with self._conn() as conn:
             repo = self._repo_cls(conn)
-            target = repo.get_by_id(sid)
-            if not target:
-                raise NotFoundError("Hedef oturum bulunamadı")
-            if target["status"] == "kapali" and user["role"] != "admin":
-                raise ForbiddenError("Kapalı oturuma birleştirme yapmak için yönetici yetkisi gerekir")
-
-            src_rows = repo.get_by_ids(src_ids)
-            src_map = {r["id"]: r for r in src_rows}
-            missing = [x for x in src_ids if x not in src_map]
-            if missing:
-                raise NotFoundError(f"Kaynak oturum bulunamadı: #{missing[0]}")
-
-            for s_id in src_ids:
-                sr = src_map[s_id]
-                if (
-                    target["pharmacy_id"] is not None
-                    and sr["pharmacy_id"] is not None
-                    and target["pharmacy_id"] != sr["pharmacy_id"]
-                ):
-                    raise ConflictError(
-                        f"#{s_id} ({sr['name']}) farklı bir eczaneye ait olduğu için birleştirilemez"
-                    )
-
-            seen_serials = repo.get_active_serials(sid)
-            src_items = repo.get_items_for_sessions(src_ids)
-
-            to_insert = []
-            merged_units = 0
-            dup_serials = 0
-            for it in src_items:
-                if it["serial"] is not None:
-                    pair = (it["key"], it["serial"])
-                    if pair in seen_serials:
-                        dup_serials += 1
-                        continue
-                    seen_serials.add(pair)
-                merged_units += it["qty"]
-                to_insert.append((
-                    sid,
-                    it["user_id"],
-                    it["key"],
-                    it["kind"],
-                    it["serial"],
-                    it["lot"],
-                    it["expiry"],
-                    it["qty"],
-                    it["raw"],
-                    it["area"],
-                    None,
-                    it["created_at"],
-                ))
-
-            summary = {
-                "dry_run": dry_run,
-                "target_id": sid,
-                "source_ids": src_ids,
-                "merged_scans": len(to_insert),
-                "merged_units": merged_units,
-                "duplicate_serials_skipped": dup_serials,
-            }
-            if dry_run:
-                return summary
+            self._validate_merge_targets(repo, sid, src_ids, user)
+            live_serials = repo.get_active_serials(sid)
+            filtered_rows = [
+                row for row in to_insert
+                if row[4] is None or (row[2], row[4]) not in live_serials
+            ]
+            if len(filtered_rows) != len(to_insert):
+                dup_serials += len(to_insert) - len(filtered_rows)
+                merged_units = sum(row[7] for row in filtered_rows)
+                to_insert = filtered_rows
+                summary["merged_scans"] = len(to_insert)
+                summary["merged_units"] = merged_units
+                summary["duplicate_serials_skipped"] = dup_serials
 
             if to_insert:
                 repo.bulk_insert_merged_items(to_insert)
-
-            existing_zones = {r["name"].casefold() for r in repo.get_zones_raw(sid)}
-            next_order = repo.get_max_zone_sort_order(sid)
-            for zr in repo.get_source_zones(src_ids):
-                cf = zr["name"].casefold()
-                if cf in existing_zones:
-                    continue
-                existing_zones.add(cf)
-                z_status = "sayiliyor" if zr["status"] in ("sayiliyor", "tamamlandi") else "bekliyor"
-                repo.insert_zone(sid, zr["name"], next_order, status=z_status)
-                next_order += 1
-
+            self._merge_zones(repo, sid, src_ids)
             if close_sources:
                 repo.close_sessions(src_ids, now_str())
-
             self._audit_cls(conn).record(
                 user["id"],
                 "oturum_birlestirildi",
                 f"hedef=#{sid} kaynak={src_ids} okutma={len(to_insert)} adet={merged_units} mukerrer={dup_serials}",
             )
+        events.publish("session_merged", session_id=sid, merged_scans=summary["merged_scans"])
         return summary

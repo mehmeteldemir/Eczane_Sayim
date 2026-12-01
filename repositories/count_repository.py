@@ -181,6 +181,27 @@ class CountRepository:
 
         return alt_map, prod_map, stock_map, existing_serials
 
+    def begin_immediate(self) -> None:
+        """Yazma kilidini erken alır."""
+        self._connection.execute("BEGIN IMMEDIATE")
+
+    def get_existing_serials_for_keys(
+        self, sid: int, c_pass: int, keys: list[str]
+    ) -> set[tuple[str, str]]:
+        """Verilen ürün anahtarları için oturumda aktif olan (key, serial) çiftlerini döner."""
+        existing: set[tuple[str, str]] = set()
+        for idx in range(0, len(keys), 500):
+            chunk = keys[idx:idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            for r in self._connection.execute(
+                f"SELECT key, serial FROM count_items "
+                f"WHERE session_id=? AND count_pass=? AND deleted=0 "
+                f"AND serial IS NOT NULL AND key IN ({ph})",
+                [sid, c_pass] + chunk,
+            ):
+                existing.add((r["key"], r["serial"]))
+        return existing
+
     def bulk_insert_excel_items(self, rows: list[tuple]) -> None:
         """Excel okutmalarını toplu olarak ekler."""
         self._connection.executemany(

@@ -46,6 +46,18 @@ def export_report(sid):
     )
 
 
+@bp.get("/<int:sid>/report/export-pdf")
+@login_required("admin", "yetkili")
+def export_report_pdf(sid):
+    buf, fname = _service.export_pdf_protocol(sid, g.user["id"])
+    return send_file(
+        buf,
+        as_attachment=True,
+        download_name=fname,
+        mimetype="application/pdf",
+    )
+
+
 @bp.get("/<int:sid>/report/export-its")
 @login_required("admin", "yetkili")
 def export_its(sid):
@@ -153,3 +165,31 @@ def save_signature(sid):
 def delete_signature(sid, role_key):
     deleted = _service.delete_signature(sid, role_key, g.user["id"])
     return ok(deleted=deleted)
+
+
+@bp.get("/<int:sid>/report/expiry-analysis")
+@login_required("admin", "yetkili")
+def report_expiry_analysis(sid):
+    only_multi_lot = request.args.get("only_multi_lot") in ("1", "true")
+    return ok(**_service.get_expiry_analysis(sid, only_multi_lot=only_multi_lot))
+
+
+@bp.get("/<int:sid>/report/export-expiry-analysis")
+@login_required("admin", "yetkili")
+def export_expiry_analysis(sid):
+    only_multi_lot = request.args.get("only_multi_lot") in ("1", "true")
+    buf, fname, mime = _service.export_expiry_analysis_excel(sid, only_multi_lot, g.user["id"])
+    return send_file(buf, as_attachment=True, download_name=fname, mimetype=mime)
+
+
+@bp.get("/<int:sid>/report/operations")
+@login_required("admin", "yetkili")
+def report_operations(sid):
+    return ok(**_service.get_operations_report(sid))
+
+
+@bp.get("/<int:sid>/report/export-operations")
+@login_required("admin", "yetkili")
+def export_operations(sid):
+    buf, fname, mime = _service.export_operations_excel(sid, g.user["id"])
+    return send_file(buf, as_attachment=True, download_name=fname, mimetype=mime)

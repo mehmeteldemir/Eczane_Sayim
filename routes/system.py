@@ -52,10 +52,43 @@ def app_config():
     return ok(config=_system_service.get_public_config())
 
 
+@bp.get("/api/system/mobile-connect")
+@login_required()
+def mobile_connect():
+    selected_ip = (request.args.get("ip") or "").strip() or None
+    return ok(**_system_service.get_mobile_connect_info(selected_ip))
+
+
+@bp.get("/sertifika.crt")
+def download_ca_certificate():
+    """Telefon ve bilgisayarların HTTPS uyarısını kaldırmak için kuracağı genel kök CA sertifikasını indirir."""
+    ca_path = _system_service.resolve_ca_cert_path()
+    return send_file(
+        ca_path,
+        as_attachment=True,
+        download_name="sayim_ca.crt",
+        mimetype="application/x-x509-ca-cert",
+    )
+
+
 @bp.get("/api/backups")
 @login_required("admin")
 def list_backups():
     return ok(backups=_system_service.list_backups())
+
+
+@bp.get("/api/backups/sync-status")
+@login_required("admin")
+def backup_sync_status():
+    return ok(sync=_system_service.get_backup_sync_status())
+
+
+@bp.post("/api/backups/sync-test")
+@login_required("admin")
+def test_backup_sync():
+    data = request.get_json(silent=True) or {}
+    path_override = data.get("backup_sync_dir") if "backup_sync_dir" in data else None
+    return ok(**_system_service.test_backup_sync_dir(path_override))
 
 
 @bp.post("/api/backups")
@@ -75,7 +108,13 @@ def download_backup(filename):
 @bp.post("/api/backups/<filename>/restore")
 @login_required("admin")
 def restore_backup_route(filename):
-    info = _system_service.restore_backup(filename, g.user["id"], g.user["username"])
+    info = _system_service.restore_backup(
+        filename,
+        g.user["id"],
+        g.user["username"],
+        current_token=g.token,
+        expires_at=g.user.get("expires_at"),
+    )
     return ok(**info)
 
 
@@ -105,22 +144,70 @@ def create_sse_ticket():
     return ok(ticket=ticket, expires_in=int(events.SSE_TICKET_TTL_SEC))
 
 
+def _resolve_sse_token() -> tuple[str | None, int, str]:
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return auth[7:].strip(), 200, ""
+    if request.args.get("token"):
+        return None, 401, "Güvenlik gereği token URL parametresiyle taşınamaz; /api/events/ticket kullanın"
+    ticket = (request.args.get("ticket") or "").strip()
+    if not ticket:
+        return None, 401, "Oturum gerekli"
+    consumed = events.consume_ticket(ticket)
+    if not consumed:
+        return None, 401, "SSE bileti geçersiz, süresi dolmuş veya daha önce kullanılmış"
+    return consumed[0], 200, ""
+
+
+def _drain_pending_sse(q: queue.Queue, filter_sid: int | None):
+    while True:
+        try:
+            msg = q.get_nowait()
+        except queue.Empty:
+            return
+        if filter_sid is None or msg.get("session_id") in (None, filter_sid):
+            yield events.format_sse("update", msg, event_id=msg.get("seq"))
+
+
+def _sse_stream(token: str, filter_sid: int | None, once: bool):
+    with events.subscribe() as q:
+        if q is None:
+            yield events.format_sse("busy", {"ok": False, "reason": "max_subscribers"})
+            return
+        yield events.format_sse("connected", {"ok": True, "server_time": now_str()})
+        if once:
+            yield from _drain_pending_sse(q, filter_sid)
+            return
+
+        last_auth_check = time.monotonic()
+        while True:
+            recheck_sec = _sse_recheck_interval()
+            try:
+                msg = q.get(timeout=15.0)
+                is_keepalive = False
+            except queue.Empty:
+                msg = None
+                is_keepalive = True
+
+            now_mono = time.monotonic()
+            if now_mono - last_auth_check >= recheck_sec:
+                still_ok, _, _ = _auth_service.validate_sse_token(token)
+                if not still_ok:
+                    yield events.format_sse("expired", {"ok": False, "reason": "token_expired"})
+                    return
+                last_auth_check = now_mono
+
+            if is_keepalive:
+                yield ": keepalive\n\n"
+            elif filter_sid is None or msg.get("session_id") in (None, filter_sid):
+                yield events.format_sse("update", msg, event_id=msg.get("seq"))
+
+
 @bp.get("/api/events")
 def sse_events():
-    auth = request.headers.get("Authorization", "")
-    token = ""
-    if auth.startswith("Bearer "):
-        token = auth[7:].strip()
-    else:
-        if request.args.get("token"):
-            return err("Güvenlik gereği token URL parametresiyle taşınamaz; /api/events/ticket kullanın", 401)
-        ticket = (request.args.get("ticket") or "").strip()
-        if not ticket:
-            return err("Oturum gerekli", 401)
-        consumed = events.consume_ticket(ticket)
-        if not consumed:
-            return err("SSE bileti geçersiz, süresi dolmuş veya daha önce kullanılmış", 401)
-        token, _ = consumed
+    token, status_code, msg_err = _resolve_sse_token()
+    if not token:
+        return err(msg_err, status_code)
 
     valid, status_code, msg_err = _auth_service.validate_sse_token(token)
     if not valid:
@@ -128,54 +215,12 @@ def sse_events():
 
     filter_sid = request.args.get("session_id", type=int)
     once = request.args.get("once") in ("1", "true")
-
-    def _stream():
-        with events.subscribe() as q:
-            if q is None:
-                yield events.format_sse("busy", {"ok": False, "reason": "max_subscribers"})
-                return
-            yield events.format_sse("connected", {"ok": True, "server_time": now_str()})
-            if once:
-                while True:
-                    try:
-                        msg = q.get_nowait()
-                    except queue.Empty:
-                        break
-                    if filter_sid is None or msg.get("session_id") in (None, filter_sid):
-                        yield events.format_sse("update", msg, event_id=msg.get("seq"))
-                return
-
-            last_auth_check = time.monotonic()
-            while True:
-                recheck_sec = _sse_recheck_interval()
-                try:
-                    msg = q.get(timeout=15.0)
-                    now_mono = time.monotonic()
-                    if now_mono - last_auth_check >= recheck_sec:
-                        still_ok, _, _ = _auth_service.validate_sse_token(token)
-                        if not still_ok:
-                            yield events.format_sse("expired", {"ok": False, "reason": "token_expired"})
-                            return
-                        last_auth_check = now_mono
-                    if filter_sid is None or msg.get("session_id") in (None, filter_sid):
-                        yield events.format_sse("update", msg, event_id=msg.get("seq"))
-                except queue.Empty:
-                    now_mono = time.monotonic()
-                    if now_mono - last_auth_check >= recheck_sec:
-                        still_ok, _, _ = _auth_service.validate_sse_token(token)
-                        if not still_ok:
-                            yield events.format_sse("expired", {"ok": False, "reason": "token_expired"})
-                            return
-                        last_auth_check = now_mono
-                    yield ": keepalive\n\n"
-
     return Response(
-        stream_with_context(_stream()),
+        stream_with_context(_sse_stream(token, filter_sid, once)),
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
         },
     )
 

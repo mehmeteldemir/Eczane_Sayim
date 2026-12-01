@@ -1,5 +1,6 @@
 """Sayım okutma, toplu okutma, Excel aktarımı, düzenleme, anomali ve ilerleme iş kuralları."""
 import csv
+from dataclasses import dataclass
 import math
 import os
 import re
@@ -16,9 +17,10 @@ import config
 import db
 import events
 import gs1
-from common import FMT, fmt_date_tr, now, now_str
+from core_time import FMT, fmt_date_tr, now, now_str
 from repositories.audit_repository import AuditRepository
 from repositories.count_repository import CountRepository
+from services.barcode_lookup_service import trigger_async_barcode_lookup
 from services.errors import (
     ConflictError,
     ForbiddenError,
@@ -46,9 +48,9 @@ _HEADER_B = frozenset({
 })
 
 
-def _load_session(conn, sid: int, user: dict, need_open: bool = False):
-    repo = CountRepository(conn)
-    sess = repo.get_session(sid)
+def _load_session(conn, sid: int, user: dict, need_open: bool = False, repo=None):
+    count_repo = repo if repo is not None else CountRepository(conn)
+    sess = count_repo.get_session(sid)
     if not sess or not can_see_session(conn, sid, user):
         raise NotFoundError("Oturum bulunamadı")
     if need_open and sess["status"] != "acik":
@@ -121,60 +123,47 @@ def _parse_ts(v) -> str:
     return min(t, now()).strftime(FMT)
 
 
-def register_scan(
-    conn,
-    sess,
-    user: dict,
-    raw,
-    qty: int,
-    client_uuid: str | None,
-    area: str,
-    created_at: str | None = None,
-    *,
-    allow_drug_barcode: bool = False,
-    include_totals: bool = True,
-    count_pass: int = 1,
-) -> dict:
-    """Tek bir okutmayı ayrıştırır, doğrular, veritabanına yazar ve yanıt sözlüğünü döner."""
-    repo = CountRepository(conn)
-    sid = sess["id"]
-    blind = bool(sess["blind_mode"]) if "blind_mode" in sess.keys() else False
-    c_pass = int(count_pass) if blind and int(count_pass or 1) in (1, 2) else 1
+@dataclass(frozen=True)
+class ScanRequest:
+    """Tek bir okutma isteğinin girdi alanlarını taşıyan DTO."""
+    raw: str
+    qty: int = 1
+    client_uuid: str | None = None
+    area: str = ""
+    created_at: str | None = None
+    allow_drug_barcode: bool = False
+    include_totals: bool = True
+    count_pass: int = 1
 
-    def fail(status, msg, sound="error", **extra):
-        return {"ok": False, "status": status, "message": msg, "sound": sound, **extra}
 
-    def synced(prev):
-        return {
-            "ok": True,
-            "status": "synced_before",
-            "sound": "ok",
-            "message": "Bu okuma daha önce kaydedilmiş",
-            "item": _item_dict(prev),
-        }
+def _scan_fail(status: str, msg: str, sound: str = "error", **extra) -> dict:
+    return {"ok": False, "status": status, "message": msg, "sound": sound, **extra}
 
-    if client_uuid:
-        prev = repo.get_item_by_client_uuid(sid, client_uuid)
-        if prev:
-            return synced(prev)
 
-    res = gs1.parse_scan(raw or "")
-    if not res.ok:
-        return fail("rejected", res.error or "Barkod okunamadı")
+def _scan_synced(prev) -> dict:
+    return {
+        "ok": True,
+        "status": "synced_before",
+        "sound": "ok",
+        "message": "Bu okuma daha önce kaydedilmiş",
+        "item": _item_dict(prev),
+    }
 
-    key, prod = repo.resolve_product(res.key)
-    warnings = list(res.warnings)
-    kind = res.kind
 
-    if res.expiry:
-        today = date.today()
-        if res.expiry < today.isoformat():
-            if config.EXPIRED_POLICY == "reddet":
-                return fail("rejected", f"SKT geçmiş ({fmt_date_tr(res.expiry)})", expiry=res.expiry)
-            warnings.append(f"SKT GEÇMİŞ ({fmt_date_tr(res.expiry)})")
-        elif res.expiry <= (today + timedelta(days=config.EXPIRY_WARN_DAYS)).isoformat():
-            warnings.append(f"SKT yakın ({fmt_date_tr(res.expiry)})")
+def _evaluate_expiry_policy(expiry: str | None, warnings: list[str]) -> dict | None:
+    if not expiry:
+        return None
+    today = date.today()
+    if expiry < today.isoformat():
+        if config.EXPIRED_POLICY == "reddet":
+            return _scan_fail("rejected", f"SKT geçmiş ({fmt_date_tr(expiry)})", expiry=expiry)
+        warnings.append(f"SKT GEÇMİŞ ({fmt_date_tr(expiry)})")
+    elif expiry <= (today + timedelta(days=config.EXPIRY_WARN_DAYS)).isoformat():
+        warnings.append(f"SKT yakın ({fmt_date_tr(expiry)})")
+    return None
 
+
+def _validate_drug_policy(kind: str, prod, allow_drug_barcode: bool) -> dict | None:
     if (
         kind == "urun"
         and prod
@@ -182,10 +171,11 @@ def register_scan(
         and config.REQUIRE_DATAMATRIX_FOR_DRUGS
         and not allow_drug_barcode
     ):
-        return fail("rejected", "Bu ürün ilaç: karekodu (DataMatrix) okutun", name=prod["name"] or "")
+        return _scan_fail("rejected", "Bu ürün ilaç: karekodu (DataMatrix) okutun", name=prod["name"] or "")
+    return None
 
-    qty = 1 if kind == "ilac" else qty
 
+def _resolve_stock_and_name(repo, sess, key: str, prod, blind: bool, user: dict, warnings: list[str]):
     stock = None
     if sess["stock_import_id"]:
         stock = repo.get_stock_item(sess["stock_import_id"], key)
@@ -196,51 +186,131 @@ def register_scan(
         if stock and stock["name"]
         else (prod["name"] if prod and prod["name"] else "")
     )
+    return stock, name
+
+
+def _handle_scan_integrity_error(
+    exc: sqlite3.IntegrityError,
+    repo,
+    sid: int,
+    c_pass: int,
+    key: str,
+    serial: str | None,
+    client_uuid: str | None,
+    blind: bool,
+    user: dict,
+    name: str,
+) -> dict | None:
+    if "client_uuid" in str(exc) and client_uuid:
+        prev = repo.get_item_by_client_uuid(sid, client_uuid)
+        if prev:
+            return _scan_synced(prev)
+    if serial is not None:
+        dup = repo.find_duplicate_serial(sid, c_pass, key, serial)
+        if dup:
+            who = (
+                ""
+                if (blind and user["role"] == "sayimci" and dup["username"] != user["username"])
+                else f" ({dup['username']}, {dup['created_at']})"
+            )
+            return _scan_fail("duplicate", f"Bu seri daha önce okutulmuş{who}", name=name, serial=serial)
+    return None
+
+
+def _compute_scan_totals(repo, sid: int, key: str, c_pass: int, blind: bool, user: dict, stock) -> dict:
+    if blind:
+        t = repo.get_blind_totals(sid, key, c_pass, user["id"])
+        if user["role"] == "sayimci":
+            return {"mine": t["mine"], "count_pass": c_pass}
+        counted = {"product_total": t["pass_total"], "mine": t["mine"], "count_pass": c_pass}
+        if stock:
+            counted["stock_qty"] = stock["qty"]
+        return counted
+    t = repo.get_product_totals(sid, key, user["id"])
+    counted = {"product_total": t["total"], "mine": t["mine"]}
+    if stock and (user["role"] != "sayimci" or config.SHOW_STOCK_TO_COUNTER):
+        counted["stock_qty"] = stock["qty"]
+    return counted
+
+
+def register_scan(
+    conn,
+    sess,
+    user: dict,
+    raw,
+    qty: int = 1,
+    client_uuid: str | None = None,
+    area: str = "",
+    created_at: str | None = None,
+    *,
+    allow_drug_barcode: bool = False,
+    include_totals: bool = True,
+    count_pass: int = 1,
+    repo=None,
+) -> dict:
+    """Tek bir okutmayı ayrıştırır, doğrular, veritabanına yazar ve yanıt sözlüğünü döner."""
+    req = raw if isinstance(raw, ScanRequest) else ScanRequest(
+        raw=raw or "",
+        qty=qty,
+        client_uuid=client_uuid,
+        area=area,
+        created_at=created_at,
+        allow_drug_barcode=allow_drug_barcode,
+        include_totals=include_totals,
+        count_pass=count_pass,
+    )
+    count_repo = repo if repo is not None else CountRepository(conn)
+    sid = sess["id"]
+    blind = bool(sess["blind_mode"]) if "blind_mode" in sess.keys() else False
+    c_pass = int(req.count_pass) if blind and int(req.count_pass or 1) in (1, 2) else 1
+
+    if req.client_uuid:
+        prev = count_repo.get_item_by_client_uuid(sid, req.client_uuid)
+        if prev:
+            return _scan_synced(prev)
+
+    res = gs1.parse_scan(req.raw or "")
+    if not res.ok:
+        return _scan_fail("rejected", res.error or "Barkod okunamadı")
+
+    key, prod = count_repo.resolve_product(res.key)
+    warnings = list(res.warnings)
+    kind = res.kind
+
+    if (err_resp := _evaluate_expiry_policy(res.expiry, warnings)):
+        return err_resp
+    if (err_resp := _validate_drug_policy(kind, prod, req.allow_drug_barcode)):
+        return err_resp
+
+    effective_qty = 1 if kind == "ilac" else req.qty
+    stock, name = _resolve_stock_and_name(count_repo, sess, key, prod, blind, user, warnings)
 
     try:
-        item_id = repo.insert_item((
+        item_id = count_repo.insert_item((
             sid, user["id"], key, kind, res.serial, res.lot, res.expiry,
-            qty, (raw or "")[:200], area or None, c_pass, client_uuid, created_at or now_str(),
+            effective_qty, (req.raw or "")[:200], req.area or None, c_pass,
+            req.client_uuid, req.created_at or now_str(),
         ))
-    except sqlite3.IntegrityError as e:
-        if "client_uuid" in str(e) and client_uuid:
-            prev = repo.get_item_by_client_uuid(sid, client_uuid)
-            if prev:
-                return synced(prev)
-        if res.serial is not None:
-            dup = repo.find_duplicate_serial(sid, c_pass, key, res.serial)
-            if dup:
-                who = (
-                    ""
-                    if (blind and user["role"] == "sayimci" and dup["username"] != user["username"])
-                    else f" ({dup['username']}, {dup['created_at']})"
-                )
-                return fail("duplicate", f"Bu seri daha önce okutulmuş{who}", name=name, serial=res.serial)
+    except sqlite3.IntegrityError as exc:
+        handled = _handle_scan_integrity_error(
+            exc, count_repo, sid, c_pass, key, res.serial, req.client_uuid, blind, user, name
+        )
+        if handled is not None:
+            return handled
         raise
 
-    if area:
-        repo.mark_zone_active(sid, area)
+    if req.area:
+        count_repo.mark_zone_active(sid, req.area)
     if prod is None:
-        repo.ensure_product_exists(key, kind)
+        count_repo.ensure_product_exists(key, kind)
     elif kind == "ilac" and prod["kind"] != "ilac":
-        repo.upgrade_product_to_drug(key)
+        count_repo.upgrade_product_to_drug(key)
 
-    counted = {}
-    if include_totals:
-        if blind:
-            t = repo.get_blind_totals(sid, key, c_pass, user["id"])
-            if user["role"] == "sayimci":
-                counted = {"mine": t["mine"], "count_pass": c_pass}
-            else:
-                counted = {"product_total": t["pass_total"], "mine": t["mine"], "count_pass": c_pass}
-                if stock:
-                    counted["stock_qty"] = stock["qty"]
-        else:
-            t = repo.get_product_totals(sid, key, user["id"])
-            counted = {"product_total": t["total"], "mine": t["mine"]}
-            if stock and (user["role"] != "sayimci" or config.SHOW_STOCK_TO_COUNTER):
-                counted["stock_qty"] = stock["qty"]
-
+    counted = (
+        _compute_scan_totals(count_repo, sid, key, c_pass, blind, user, stock)
+        if req.include_totals
+        else {}
+    )
     reg_type = prod["reg_type"] if prod and prod["reg_type"] else "normal"
     cold_chain = bool(prod["cold_chain"]) if prod else False
 
@@ -262,7 +332,7 @@ def register_scan(
             "serial": res.serial,
             "lot": res.lot,
             "expiry": res.expiry,
-            "qty": qty,
+            "qty": effective_qty,
             "count_pass": c_pass,
             "reg_type": reg_type,
             "cold_chain": cold_chain,
@@ -801,6 +871,12 @@ class CountService:
             result = register_scan(conn, sess, user, data.get("raw"), qty, cu, area, count_pass=c_pass)
         if result.get("ok") and result.get("status") == "saved":
             events.publish("scan", session_id=sid, item_id=result["item"]["id"])
+            if not result.get("name"):
+                trigger_async_barcode_lookup(
+                    result["item"]["key"],
+                    kind_hint=result["item"]["kind"],
+                    user_id=user["id"],
+                )
         return result
 
     def scan_batch(self, sid: int, data: dict, user: dict) -> dict:
@@ -845,6 +921,13 @@ class CountService:
                 results.append(res)
         if saved > 0:
             events.publish("scan_batch", session_id=sid, saved=saved)
+            for res in results:
+                if res.get("ok") and res.get("status") == "saved" and not res.get("name") and res.get("item"):
+                    trigger_async_barcode_lookup(
+                        res["item"]["key"],
+                        kind_hint=res["item"]["kind"],
+                        user_id=user["id"],
+                    )
         return {"results": results, "saved": saved, "failed": failed}
 
     @staticmethod
@@ -942,102 +1025,93 @@ class CountService:
         parsed_rows, raw_keys = _preparse_excel_scan_rows(data_rows)
         ts_now = now_str()
 
-        if dry_run:
-            ro_conn = db.connect()
-            try:
-                sess = _load_session(ro_conn, sid, user, need_open=True)
-                ro_repo = self._repo_cls(ro_conn)
-                area = ro_repo.get_user_area(sid, user["id"]) or req_area
-                c_pass = _resolve_pass(ro_repo, sess, user)
-                alt_map, prod_map, stock_map, existing_serials = ro_repo.load_excel_lookup_maps(
-                    sess, c_pass, raw_keys
-                )
-            finally:
-                ro_conn.close()
-
-            ev = _evaluate_excel_scans_in_memory(
-                parsed_rows,
-                sess=sess,
-                user=user,
-                area=area,
-                c_pass=c_pass,
-                ts_now=ts_now,
-                allow_drug_barcode=allow_drug_barcode,
-                alt_map=alt_map,
-                prod_map=prod_map,
-                stock_map=stock_map,
-                existing_serials=existing_serials,
+        ro_conn = db.connect()
+        try:
+            ro_repo = self._repo_cls(ro_conn)
+            sess = _load_session(ro_conn, sid, user, need_open=True, repo=ro_repo)
+            area = ro_repo.get_user_area(sid, user["id"]) or req_area
+            c_pass = _resolve_pass(ro_repo, sess, user)
+            alt_map, prod_map, stock_map, existing_serials = ro_repo.load_excel_lookup_maps(
+                sess, c_pass, raw_keys
             )
-            return {
-                "dry_run": True,
-                "filename": file_storage.filename,
-                "total_rows": len(data_rows),
-                "header_skipped": header_skipped,
-                "first_row_preview": first_row_preview,
-                "valid_count": ev["saved"],
-                "saved": 0,
-                "datamatrix_count": ev["datamatrix_count"],
-                "barcode_count": ev["barcode_count"],
-                "barcode_units": ev["barcode_units"],
-                "total_units": ev["total_units"],
-                "warning_count": ev["warning_count"],
-                "error_count": len(ev["errors"]),
-                "duplicate_count": ev["duplicate_count"],
-                "preview_items": ev["preview_items"],
-                "errors": ev["errors"][:config.ERROR_REPORT_LIMIT],
-            }
+        finally:
+            ro_conn.close()
+
+        ev = _evaluate_excel_scans_in_memory(
+            parsed_rows,
+            sess=sess,
+            user=user,
+            area=area,
+            c_pass=c_pass,
+            ts_now=ts_now,
+            allow_drug_barcode=allow_drug_barcode,
+            alt_map=alt_map,
+            prod_map=prod_map,
+            stock_map=stock_map,
+            existing_serials=existing_serials,
+        )
+
+        payload = {
+            "dry_run": dry_run,
+            "filename": file_storage.filename,
+            "total_rows": len(data_rows),
+            "header_skipped": header_skipped,
+            "first_row_preview": first_row_preview,
+            "valid_count": ev["saved"],
+            "saved": 0 if dry_run else ev["saved"],
+            "datamatrix_count": ev["datamatrix_count"],
+            "barcode_count": ev["barcode_count"],
+            "barcode_units": ev["barcode_units"],
+            "total_units": ev["total_units"],
+            "warning_count": ev["warning_count"],
+            "error_count": len(ev["errors"]),
+            "duplicate_count": ev["duplicate_count"],
+            "preview_items": ev["preview_items"],
+            "errors": ev["errors"][:config.ERROR_REPORT_LIMIT],
+        }
+        if dry_run:
+            return payload
+
+        if ev["saved"] == 0:
+            raise UnprocessableError(
+                "Dosyada sayım listesine eklenecek geçerli satır bulunamadı",
+                **payload,
+            )
 
         conn = db.connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            sess = _load_session(conn, sid, user, need_open=True)
             repo = self._repo_cls(conn)
-            area = repo.get_user_area(sid, user["id"]) or req_area
-            c_pass = _resolve_pass(repo, sess, user)
-            alt_map, prod_map, stock_map, existing_serials = repo.load_excel_lookup_maps(
-                sess, c_pass, raw_keys
-            )
-            ev = _evaluate_excel_scans_in_memory(
-                parsed_rows,
-                sess=sess,
-                user=user,
-                area=area,
-                c_pass=c_pass,
-                ts_now=ts_now,
-                allow_drug_barcode=allow_drug_barcode,
-                alt_map=alt_map,
-                prod_map=prod_map,
-                stock_map=stock_map,
-                existing_serials=existing_serials,
-            )
+            repo.begin_immediate()
+            _load_session(conn, sid, user, need_open=True, repo=repo)
 
-            payload = {
-                "dry_run": False,
-                "filename": file_storage.filename,
-                "total_rows": len(data_rows),
-                "header_skipped": header_skipped,
-                "first_row_preview": first_row_preview,
-                "valid_count": ev["saved"],
-                "saved": ev["saved"],
-                "datamatrix_count": ev["datamatrix_count"],
-                "barcode_count": ev["barcode_count"],
-                "barcode_units": ev["barcode_units"],
-                "total_units": ev["total_units"],
-                "warning_count": ev["warning_count"],
-                "error_count": len(ev["errors"]),
-                "duplicate_count": ev["duplicate_count"],
-                "preview_items": ev["preview_items"],
-                "errors": ev["errors"][:config.ERROR_REPORT_LIMIT],
-            }
+            insert_rows = ev["insert_rows"]
+            serial_keys = sorted({row[2] for row in insert_rows if row[4] is not None})
+            if serial_keys:
+                live_serials = repo.get_existing_serials_for_keys(sid, c_pass, serial_keys)
+                if live_serials:
+                    filtered = [
+                        row for row in insert_rows
+                        if row[4] is None or (row[2], row[4]) not in live_serials
+                    ]
+                    skipped_concurrent = len(insert_rows) - len(filtered)
+                    if skipped_concurrent:
+                        insert_rows = filtered
+                        payload["saved"] = len(insert_rows)
+                        payload["valid_count"] = len(insert_rows)
+                        payload["duplicate_count"] += skipped_concurrent
+                        payload["total_units"] = sum(row[7] for row in insert_rows)
+                        payload["datamatrix_count"] = sum(1 for row in insert_rows if row[4] is not None)
+                        payload["barcode_count"] = sum(1 for row in insert_rows if row[4] is None)
+                        payload["barcode_units"] = sum(row[7] for row in insert_rows if row[4] is None)
 
-            if ev["saved"] == 0:
+            if not insert_rows:
                 conn.rollback()
                 raise UnprocessableError(
                     "Dosyada sayım listesine eklenecek geçerli satır bulunamadı",
                     **payload,
                 )
 
-            repo.bulk_insert_excel_items(ev["insert_rows"])
+            repo.bulk_insert_excel_items(insert_rows)
             if ev["new_products"]:
                 repo.bulk_insert_missing_products(list(ev["new_products"].items()))
             if ev["upgraded_drug_keys"]:
@@ -1049,7 +1123,7 @@ class CountService:
             self._audit_cls(conn).record(
                 user["id"],
                 "excel_sayim_aktarildi",
-                f"oturum={sid} dosya={safe_fname} kayit={ev['saved']} adet={ev['total_units']} atlanan={len(ev['errors'])}",
+                f"oturum={sid} dosya={safe_fname} kayit={payload['saved']} adet={payload['total_units']} atlanan={len(ev['errors'])}",
             )
             payload["zones"] = zones_of(conn, sid)
             conn.commit()
@@ -1059,7 +1133,7 @@ class CountService:
         finally:
             conn.close()
 
-        events.publish("excel_import", session_id=sid, saved=ev["saved"])
+        events.publish("excel_import", session_id=sid, saved=payload["saved"])
         return payload
 
     def catalog_search(self, sid: int, q: str, user: dict) -> list[dict]:

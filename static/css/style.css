@@ -2023,3 +2023,99 @@ tr.row-deleted td {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Mobil Bağlantı (QR Kod) Modalı */
+.mobile-qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  text-align: center;
+}
+.mobile-qr-frame {
+  padding: 12px;
+  background: #ffffff;
+  border-radius: 14px;
+  border: 1px solid var(--border, #e2e8f0);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.mobile-qr-frame img {
+  display: block;
+  width: 220px;
+  height: 220px;
+}
+.mobile-qr-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13.5px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.12));
+  word-break: break-all;
+}
+.mobile-qr-ips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.mobile-qr-steps {
+  text-align: left;
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted, #64748b);
+  width: 100%;
+}
+
+/* Kamera ile Karekod / Barkod Okuyucu */
+.camera-panel {
+  margin-bottom: 14px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--bg-soft, #0f172a);
+}
+.camera-viewport {
+  position: relative;
+  width: 100%;
+  max-height: 290px;
+  background: #020617;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.camera-viewport video {
+  width: 100%;
+  max-height: 290px;
+  object-fit: cover;
+  display: block;
+}
+.camera-reticle {
+  position: absolute;
+  width: 210px;
+  height: 130px;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  border-radius: 12px;
+  box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.35);
+  pointer-events: none;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.camera-reticle.is-hit {
+  border-color: #22c55e;
+  transform: scale(1.04);
+}
+.camera-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: var(--card, #ffffff);
+}

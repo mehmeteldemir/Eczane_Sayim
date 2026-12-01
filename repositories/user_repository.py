@@ -7,6 +7,10 @@ class UserRepository:
     def __init__(self, connection):
         self._connection = connection
 
+    def ping(self) -> bool:
+        """Veritabanı bağlantısının çalıştığını doğrular."""
+        return self._connection.execute("SELECT 1").fetchone() is not None
+
     def get_by_username(self, username: str):
         """Kullanıcı adına göre kullanıcı satırını döner."""
         return self._connection.execute(
@@ -135,11 +139,20 @@ class UserRepository:
         """Süresi dolmuş token'ları temizler."""
         self._connection.execute("DELETE FROM tokens WHERE expires_at < ?", (now_iso,))
 
+    def get_password_hash(self, uid: int) -> str | None:
+        """Kullanıcının yalnızca parola özetini döner."""
+        row = self._connection.execute(
+            "SELECT password_hash FROM users WHERE id = ?", (uid,)
+        ).fetchone()
+        return row["password_hash"] if row else None
+
     def find_session_by_token_hash(self, token_hash: str):
-        """Token özetine karşılık gelen kullanıcı ve bitiş süresini döner."""
+        """Token özetine karşılık gelen güvenli kullanıcı alanlarını ve bitiş süresini döner."""
         return self._connection.execute(
-            "SELECT u.*, t.expires_at FROM tokens t "
-            "JOIN users u ON u.id = t.user_id WHERE t.token = ?",
+            "SELECT u.id, u.username, u.full_name, u.role, u.active, "
+            "u.must_change_password, u.failed_logins, u.locked_until, u.created_at, "
+            "t.expires_at "
+            "FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token = ?",
             (token_hash,),
         ).fetchone()
 

@@ -1,4 +1,5 @@
 import { apiFetch, downloadFile } from "../api.js";
+import { createCameraScanner } from "../camera_scanner.js?v=1";
 import { confirmModal, esc, fmtDate, fmtDateTime, fmtNum, icons, offlineQueue, openModal, openQuickProductModal, playSound, renderRegBadges, toast } from "../ui.js";
 
 function localTs() {
@@ -132,8 +133,25 @@ export async function render(container, ctx) {
         <h3 class="card-title">Barkod / İTS Karekod Girişi</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button id="recount-list-btn" type="button" class="btn btn-outline">Kontrol Listesi <span id="recount-pending-badge" class="badge badge-warn num hidden">0</span></button>
+          <button id="camera-scan-btn" type="button" class="btn btn-outline">${icons.camera} Kamera ile Okut</button>
           <button id="manual-add-btn" type="button" class="btn btn-outline">${icons.plus} İsimden Ara / Manuel Ekle</button>
           <button id="excel-import-btn" type="button" class="btn btn-outline">${icons.upload} Excel'den Veri Ekle</button>
+        </div>
+      </div>
+      <div id="camera-panel" class="camera-panel hidden">
+        <div class="camera-viewport">
+          <video id="camera-video" playsinline muted></video>
+          <div id="camera-reticle" class="camera-reticle" aria-hidden="true"></div>
+        </div>
+        <div class="camera-controls">
+          <span id="camera-status" class="muted" style="font-size:12.5px;">Kamera başlatılıyor...</span>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;">
+              <input id="camera-continuous" type="checkbox" checked> Sürekli okut
+            </label>
+            <button id="camera-torch-btn" type="button" class="btn btn-sm btn-outline hidden">Fener</button>
+            <button id="camera-close-btn" type="button" class="btn btn-sm btn-ghost">Kamerayı Kapat</button>
+          </div>
         </div>
       </div>
       <form id="scan-form" autocomplete="off" novalidate>
@@ -1411,6 +1429,92 @@ export async function render(container, ctx) {
     }
   };
 
+  const scanForm = container.querySelector("#scan-form");
+  const cameraBtn = container.querySelector("#camera-scan-btn");
+  const cameraPanel = container.querySelector("#camera-panel");
+  const cameraVideo = container.querySelector("#camera-video");
+  const cameraReticle = container.querySelector("#camera-reticle");
+  const cameraStatus = container.querySelector("#camera-status");
+  const cameraContinuous = container.querySelector("#camera-continuous");
+  const cameraTorchBtn = container.querySelector("#camera-torch-btn");
+  const cameraCloseBtn = container.querySelector("#camera-close-btn");
+
+  let activeCamera = null;
+  let flashTimer = null;
+
+  const stopCamera = () => {
+    if (activeCamera) {
+      activeCamera.stop();
+      activeCamera = null;
+    }
+    if (flashTimer) {
+      clearTimeout(flashTimer);
+      flashTimer = null;
+    }
+    cameraPanel.classList.add("hidden");
+    cameraTorchBtn.classList.add("hidden");
+    cameraTorchBtn.textContent = "Fener";
+    cameraBtn.innerHTML = `${icons.camera} Kamera ile Okut`;
+  };
+
+  const startCamera = async () => {
+    if (!sid) {
+      toast("Önce eczane seçmelisiniz", "error");
+      return;
+    }
+    if (activeCamera) {
+      stopCamera();
+      return;
+    }
+    cameraPanel.classList.remove("hidden");
+    cameraStatus.textContent = "Kamera izni isteniyor...";
+    try {
+      activeCamera = await createCameraScanner({
+        videoEl: cameraVideo,
+        continuous: cameraContinuous.checked,
+        onStatus: (msg) => {
+          cameraStatus.textContent = msg;
+        },
+        onDetect: (code) => {
+          cameraReticle.classList.add("is-hit");
+          if (flashTimer) clearTimeout(flashTimer);
+          flashTimer = setTimeout(() => cameraReticle.classList.remove("is-hit"), 280);
+          rawInput.value = code;
+          if (typeof scanForm.requestSubmit === "function") {
+            scanForm.requestSubmit();
+          } else {
+            scanForm.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+          }
+          if (!cameraContinuous.checked) {
+            stopCamera();
+          }
+        },
+      });
+      cameraBtn.innerHTML = `${icons.camera} Kamerayı Kapat`;
+      if (activeCamera.torchSupported) {
+        cameraTorchBtn.classList.remove("hidden");
+      }
+    } catch (err) {
+      stopCamera();
+      toast(err.message || "Kamera açılamadı", "error");
+    }
+  };
+
+  cameraBtn.onclick = startCamera;
+  cameraCloseBtn.onclick = () => {
+    stopCamera();
+    focusScanner();
+  };
+  cameraContinuous.onchange = () => {
+    if (activeCamera) activeCamera.setContinuous(cameraContinuous.checked);
+  };
+  cameraTorchBtn.onclick = async () => {
+    if (!activeCamera) return;
+    const on = await activeCamera.toggleTorch();
+    cameraTorchBtn.textContent = on ? "Feneri Kapat" : "Fener";
+  };
+  window.addEventListener("pagehide", stopCamera);
+
   const onKeyDown = (e) => {
     const modalRoot = document.getElementById("modal-root");
     if (modalRoot && !modalRoot.classList.contains("hidden")) return;
@@ -1428,6 +1532,8 @@ export async function render(container, ctx) {
   focusScanner();
 
   return () => {
+    stopCamera();
+    window.removeEventListener("pagehide", stopCamera);
     document.removeEventListener("keydown", onKeyDown);
   };
 }

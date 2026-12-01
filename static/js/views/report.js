@@ -61,7 +61,7 @@ export async function render(container, ctx) {
     ctx.setActiveSessionId(sid);
   }
 
-  let tab = "all"; // all | diff | lots | expiry_actions | trend | recount
+  let tab = "all"; // all | diff | lots | expiry_analysis | expiry_actions | trend | operations | recount
   let statusFilter = "";
   let kindFilter = "";
   let specialFilter = "";
@@ -72,13 +72,23 @@ export async function render(container, ctx) {
 
   let repData = null;
   let lotsData = null;
+  let expiryAnalysisData = null;
+  let onlyMultiLot = false;
   let expiryActionsData = null;
   let expiryDays = ctx.config?.expiry_warn_days || 90;
   let trendData = null;
   let trendPrevId = "";
+  let operationsData = null;
   let blindData = null;
   let blindOnlyConflict = false;
   let recountData = null;
+
+  function fmtTL(val) {
+    if (val === null || val === undefined || val === "") return "—";
+    const n = Number(val);
+    if (Number.isNaN(n)) return "—";
+    return `${n.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺`;
+  }
 
   async function fetchReport() {
     if (tab === "lots") {
@@ -86,6 +96,16 @@ export async function render(container, ctx) {
       if (!repData || repData.session.id !== sid) {
         repData = await apiFetch(`/api/sessions/${sid}/report?limit=1`);
       }
+    } else if (tab === "expiry_analysis") {
+      const qs = onlyMultiLot ? "?only_multi_lot=1" : "";
+      const [ea, baseRep] = await Promise.all([
+        apiFetch(`/api/sessions/${sid}/report/expiry-analysis${qs}`),
+        (!repData || repData.session.id !== sid)
+          ? apiFetch(`/api/sessions/${sid}/report?limit=1`)
+          : Promise.resolve(repData),
+      ]);
+      expiryAnalysisData = ea;
+      repData = baseRep;
     } else if (tab === "expiry_actions") {
       const [ea, baseRep] = await Promise.all([
         apiFetch(`/api/sessions/${sid}/report/expiry-actions?days=${expiryDays}`),
@@ -94,6 +114,15 @@ export async function render(container, ctx) {
           : Promise.resolve(repData),
       ]);
       expiryActionsData = ea;
+      repData = baseRep;
+    } else if (tab === "operations") {
+      const [op, baseRep] = await Promise.all([
+        apiFetch(`/api/sessions/${sid}/report/operations`),
+        (!repData || repData.session.id !== sid)
+          ? apiFetch(`/api/sessions/${sid}/report?limit=1`)
+          : Promise.resolve(repData),
+      ]);
+      operationsData = op;
       repData = baseRep;
     } else if (tab === "trend") {
       const qs = trendPrevId ? `?prev_session_id=${encodeURIComponent(trendPrevId)}` : "";
@@ -493,7 +522,8 @@ export async function render(container, ctx) {
             <button id="rep-link-stock" type="button" class="btn btn-outline">${icons.stock} Stok Bağla / Değiştir</button>
             <button id="rep-refresh" type="button" class="btn btn-outline">${icons.refresh} Yenile</button>
             <button id="rep-sign-btn" type="button" class="btn btn-outline">${icons.edit} Dijital İmza</button>
-            <button id="rep-print" type="button" class="btn btn-outline">${icons.print} Yazdır / PDF Tutanak</button>
+            <button id="rep-print" type="button" class="btn btn-outline">${icons.print} Yazdır</button>
+            <button id="rep-pdf" type="button" class="btn btn-outline">${icons.download} Resmi PDF Tutanak</button>
             <button id="rep-export" type="button" class="btn btn-primary">${icons.download} Excel Raporu İndir</button>
           </div>
         </div>
@@ -571,17 +601,23 @@ export async function render(container, ctx) {
           <button type="button" class="tab ${tab === "diff" ? "active" : ""}" data-tab="diff">Farklılar</button>
           ${repData?.session?.blind_mode ? `<button type="button" class="tab ${tab === "blind" ? "active" : ""}" data-tab="blind">Çift Kör Mutabakat${summary.blind_conflicts ? ` (${summary.blind_conflicts})` : ""}</button>` : ""}
           <button type="button" class="tab ${tab === "lots" ? "active" : ""}" data-tab="lots">İlaç LOT &amp; SKT</button>
+          <button type="button" class="tab ${tab === "expiry_analysis" ? "active" : ""}" data-tab="expiry_analysis">Miat Takvimi &amp; FEFO</button>
           <button type="button" class="tab ${tab === "expiry_actions" ? "active" : ""}" data-tab="expiry_actions">İmha &amp; İade Listesi</button>
           <button type="button" class="tab ${tab === "trend" ? "active" : ""}" data-tab="trend">Dönemsel Trend</button>
+          <button type="button" class="tab ${tab === "operations" ? "active" : ""}" data-tab="operations">Operasyon &amp; Veri Kalitesi</button>
           <button type="button" class="tab ${tab === "recount" ? "active" : ""}" data-tab="recount">Kontrol Listesi${rcSum.total ? ` (${rcSum.checked}/${rcSum.total})` : ""}</button>
         </div>
 
         ${tab === "lots"
           ? renderLotsBody()
+          : tab === "expiry_analysis"
+          ? renderExpiryAnalysisBody()
           : tab === "expiry_actions"
           ? renderExpiryActionsBody()
           : tab === "trend"
           ? renderTrendBody()
+          : tab === "operations"
+          ? renderOperationsBody()
           : tab === "blind"
           ? renderBlindBody()
           : tab === "recount"
@@ -629,6 +665,10 @@ export async function render(container, ctx) {
     container.querySelector("#rep-refresh").onclick = () => fetchReport().catch((e) => toast(e.message, "error"));
     container.querySelector("#rep-sign-btn").onclick = () => openSignatureModal();
     container.querySelector("#rep-print").onclick = () => printReport();
+    container.querySelector("#rep-pdf").onclick = () => {
+      downloadFile(`/api/sessions/${sid}/report/export-pdf`, `sayim_tutanagi_${sid}.pdf`)
+        .catch((e) => toast(e.message, "error"));
+    };
     container.querySelector("#rep-export").onclick = () => {
       downloadFile(`/api/sessions/${sid}/report/export`, `sayim_raporu_${sid}.xlsx`)
         .catch((e) => toast(e.message, "error"));
@@ -669,7 +709,47 @@ export async function render(container, ctx) {
       };
     });
 
-    if (tab === "expiry_actions") {
+    if (tab === "expiry_analysis") {
+      const multiChk = container.querySelector("#ea-multi-lot-chk");
+      if (multiChk) {
+        multiChk.onchange = () => {
+          onlyMultiLot = multiChk.checked;
+          fetchReport().catch((e) => toast(e.message, "error"));
+        };
+      }
+      const dlAnalysis = container.querySelector("#ea-analysis-xlsx");
+      if (dlAnalysis) {
+        dlAnalysis.onclick = () => {
+          const qs = onlyMultiLot ? "?only_multi_lot=1" : "";
+          downloadFile(
+            `/api/sessions/${sid}/report/export-expiry-analysis${qs}`,
+            `miat_takvimi_fefo_${sid}.xlsx`,
+          ).catch((e) => toast(e.message, "error"));
+        };
+      }
+      container.querySelectorAll(".fefo-prod-detail").forEach((el) => {
+        el.onclick = (ev) => {
+          ev.preventDefault();
+          openProductDetailModal(el.dataset.key);
+        };
+      });
+    } else if (tab === "operations") {
+      const dlOp = container.querySelector("#op-dl-xlsx");
+      if (dlOp) {
+        dlOp.onclick = () => {
+          downloadFile(
+            `/api/sessions/${sid}/report/export-operations`,
+            `operasyon_veri_kalitesi_${sid}.xlsx`,
+          ).catch((e) => toast(e.message, "error"));
+        };
+      }
+      container.querySelectorAll(".op-prod-detail").forEach((el) => {
+        el.onclick = (ev) => {
+          ev.preventDefault();
+          openProductDetailModal(el.dataset.key);
+        };
+      });
+    } else if (tab === "expiry_actions") {
       const daysSel = container.querySelector("#ea-days");
       if (daysSel) {
         daysSel.onchange = () => {
@@ -1047,6 +1127,295 @@ export async function render(container, ctx) {
     `;
   }
 
+  function renderExpiryAnalysisBody() {
+    const sum = expiryAnalysisData?.summary || {};
+    const buckets = expiryAnalysisData?.buckets || [];
+    const monthly = expiryAnalysisData?.monthly || [];
+    const fefo = expiryAnalysisData?.fefo_products || [];
+    const hasAny = (sum.total_units || 0) > 0;
+
+    const bucketColors = {
+      expired: "var(--error)",
+      d0_30: "var(--error)",
+      d31_90: "var(--warn)",
+      m3_6: "var(--warn)",
+      m6_12: "var(--primary)",
+      m12_plus: "var(--ok)",
+      no_expiry: "var(--muted)",
+    };
+
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+        <div class="pills">
+          <span class="badge badge-primary">Toplam: ${fmtNum(sum.total_units || 0)} adet</span>
+          <span class="badge badge-neutral">LOT Grubu: ${fmtNum(sum.total_lot_groups || 0)}</span>
+          <span class="badge badge-warn">Çoklu LOT Ürün: ${fmtNum(sum.multi_lot_products || 0)}</span>
+          ${sum.priced_units ? `<span class="badge badge-ok">Değer: ${esc(fmtTL(sum.total_value))}</span>` : ""}
+        </div>
+        <button id="ea-analysis-xlsx" type="button" class="btn btn-sm btn-outline" ${!hasAny ? "disabled" : ""}>${icons.download} Miat &amp; FEFO Excel</button>
+      </div>
+
+      ${!hasAny ? `<div class="empty-state">Bu oturumda SKT/LOT içeren ilaç okutması bulunmuyor.</div>` : `
+        <div class="grid-2" style="margin-bottom:16px;">
+          <div>
+            <div class="muted" style="font-size:12.5px;font-weight:600;margin-bottom:8px;">SKT Yaşlandırma Dağılımı</div>
+            <div class="area-list">
+              ${buckets.map((b) => `
+                <div class="area-row">
+                  <div class="area-head">
+                    <strong>${esc(b.label)}</strong>
+                    <span class="muted num">
+                      <strong>${fmtNum(b.units)}</strong> ad. (%${fmtNum(b.pct)})
+                      ${b.value > 0 ? ` · ${esc(fmtTL(b.value))}` : ""}
+                    </span>
+                  </div>
+                  <div class="area-bar-track">
+                    <div class="area-bar-fill" style="width:${Math.min(100, b.pct || 0)}%;background:${bucketColors[b.code] || "var(--primary)"};"></div>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+
+          <div>
+            <div class="muted" style="font-size:12.5px;font-weight:600;margin-bottom:8px;">Aylık Miat Takvimi (${monthly.length} ay)</div>
+            ${monthly.length ? `
+              <div class="table-wrap" style="max-height:290px;overflow-y:auto;">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Dönem</th>
+                      <th class="td-right">Ürün</th>
+                      <th class="td-right">LOT</th>
+                      <th class="td-right">Adet</th>
+                      <th class="td-right">Tutar</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${monthly.map((m) => `
+                      <tr>
+                        <td>
+                          <strong>${esc(m.label)}</strong>
+                          ${m.is_expired ? ` <span class="badge badge-error" style="font-size:10.5px;">Geçmiş</span>` : ""}
+                        </td>
+                        <td class="td-right num">${fmtNum(m.product_count)}</td>
+                        <td class="td-right num">${fmtNum(m.lot_count)}</td>
+                        <td class="td-right num"><strong>${fmtNum(m.units)}</strong></td>
+                        <td class="td-right num">${m.value > 0 ? esc(fmtTL(m.value)) : "—"}</td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            ` : `<div class="empty-state" style="padding:18px;">Geçerli SKT içeren kayıt yok.</div>`}
+          </div>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <div class="muted" style="font-size:12.5px;font-weight:600;">FEFO / Çoklu LOT Kırılımı (${fefo.length} ürün — önce çıkması gereken SKT en üstte)</div>
+            <label class="check-row">
+              <input id="ea-multi-lot-chk" type="checkbox" ${onlyMultiLot ? "checked" : ""}>
+              <span>Yalnızca 2+ farklı LOT/SKT içeren ilaçları göster (${fmtNum(sum.multi_lot_products || 0)})</span>
+            </label>
+          </div>
+          ${fefo.length ? `
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ürün / Barkod</th>
+                    <th class="td-right">LOT Sayısı</th>
+                    <th>FEFO Sırası (LOT · SKT · Adet · Raf)</th>
+                    <th class="td-right">Toplam Adet</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${fefo.map((p) => `
+                    <tr>
+                      <td>
+                        <a href="#" class="fefo-prod-detail" data-key="${esc(p.key)}" style="color:inherit;text-decoration:none;border-bottom:1px dashed var(--border-strong);">
+                          <strong>${esc(p.name || p.key)}</strong>
+                        </a>
+                        ${renderRegBadges(p.reg_type, p.cold_chain)}
+                        <div class="mono soft" style="font-size:12px;">${esc(p.key)}${p.company ? ` · ${esc(p.company)}` : ""}</div>
+                      </td>
+                      <td class="td-right num">
+                        <span class="badge ${p.is_multi_lot ? "badge-warn" : "badge-neutral"}">${fmtNum(p.lot_count)} LOT</span>
+                      </td>
+                      <td>
+                        <div style="display:flex;flex-direction:column;gap:4px;">
+                          ${p.lots.map((l) => `
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12.5px;">
+                              <span class="badge ${l.fefo_order === 1 ? "badge-primary" : "badge-neutral"}" style="min-width:24px;text-align:center;">#${l.fefo_order}</span>
+                              <span class="mono">${esc(l.lot || "LOT yok")}</span>
+                              <span class="num">SKT: <strong>${esc(fmtDate(l.expiry))}</strong></span>
+                              <span class="badge ${SKT_STYLE[l.skt_status] || "badge-neutral"}">${esc(l.skt_status)}${l.days_left !== null ? ` (${l.days_left}g)` : ""}</span>
+                              <span class="num"><strong>${fmtNum(l.qty)}</strong> ad.</span>
+                              ${l.areas ? `<span class="soft">· ${esc(l.areas)}</span>` : ""}
+                            </div>
+                          `).join("")}
+                        </div>
+                      </td>
+                      <td class="td-right num">
+                        <strong>${fmtNum(p.total_qty)}</strong>
+                        ${p.total_value !== null ? `<div class="soft" style="font-size:11.5px;">${esc(fmtTL(p.total_value))}</div>` : ""}
+                      </td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          ` : `<div class="empty-state">Seçilen filtreye uygun LOT/SKT kaydı bulunmuyor.</div>`}
+        </div>
+      `}
+    `;
+  }
+
+  function renderOperationsBody() {
+    const sum = operationsData?.summary || {};
+    const users = operationsData?.users || [];
+    const hourly = operationsData?.hourly || [];
+    const gaps = operationsData?.catalog_gaps || [];
+    const maxHourUnits = Math.max(...hourly.map((h) => h.units || 0), 1);
+
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+        <div class="pills">
+          <span class="badge badge-primary">Aktif Sayımcı: ${fmtNum(sum.active_users || 0)}</span>
+          <span class="badge badge-ok">Ort. Hız: ${fmtNum(sum.overall_rate_per_min || 0)} ad/dk</span>
+          <span class="badge badge-neutral">Süre: ${fmtNum(sum.duration_minutes || 0)} dk</span>
+          <span class="badge ${sum.deleted_scans ? "badge-warn" : "badge-neutral"}">İptal: ${fmtNum(sum.deleted_scans || 0)} okutma</span>
+          <span class="badge ${sum.incomplete_catalog_count ? "badge-error" : "badge-ok"}">Eksik Katalog: ${fmtNum(sum.incomplete_catalog_count || 0)} ürün</span>
+        </div>
+        <button id="op-dl-xlsx" type="button" class="btn btn-sm btn-outline" ${!users.length && !gaps.length ? "disabled" : ""}>${icons.download} Operasyon &amp; Veri Kalitesi Excel</button>
+      </div>
+
+      <div style="margin-bottom:16px;">
+        <div class="muted" style="font-size:12.5px;font-weight:600;margin-bottom:6px;">Sayımcı (Kullanıcı) Performans Raporu (${users.length} kullanıcı)</div>
+        ${users.length ? `
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Sayımcı</th>
+                  <th class="td-right">Okutma</th>
+                  <th class="td-right">Toplam Adet</th>
+                  <th class="td-right">Farklı Ürün</th>
+                  <th class="td-right">Süre (dk)</th>
+                  <th class="td-right">Hız (ad/dk)</th>
+                  <th class="td-right">İptal</th>
+                  <th>Çalışılan Raflar</th>
+                  <th>İlk / Son Okutma</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${users.map((u) => `
+                  <tr>
+                    <td>
+                      <strong>${esc(u.full_name || u.username)}</strong>
+                      <div class="soft" style="font-size:11.5px;">@${esc(u.username)} · ${esc(u.role_label)}</div>
+                    </td>
+                    <td class="td-right num">${fmtNum(u.scans)}</td>
+                    <td class="td-right num"><strong>${fmtNum(u.units)}</strong></td>
+                    <td class="td-right num">${fmtNum(u.distinct_products)}</td>
+                    <td class="td-right num">${fmtNum(u.active_minutes)}</td>
+                    <td class="td-right num"><span class="badge badge-primary">${fmtNum(u.rate_per_min)}</span></td>
+                    <td class="td-right num">
+                      ${u.deleted_scans
+                        ? `<span class="badge badge-warn">${fmtNum(u.deleted_scans)} (%${fmtNum(u.cancel_rate_pct)})</span>`
+                        : `<span class="soft">0</span>`}
+                    </td>
+                    <td style="font-size:12px;">${esc(u.areas || "—")}</td>
+                    <td class="soft num" style="font-size:11.5px;">
+                      <div>${esc(fmtDateTime(u.first_scan))}</div>
+                      <div>${esc(fmtDateTime(u.last_scan))}</div>
+                    </td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        ` : `<div class="empty-state" style="padding:18px;">Bu oturumda henüz kullanıcı okutması bulunmuyor.</div>`}
+      </div>
+
+      <div style="margin-bottom:16px;">
+        <div class="muted" style="font-size:12.5px;font-weight:600;margin-bottom:6px;">Saatlik Sayım Yoğunluğu (${hourly.length} saat dilimi)</div>
+        ${hourly.length ? `
+          <div class="area-list">
+            ${hourly.map((h) => {
+              const pct = Math.min(100, Math.round((100 * (h.units || 0)) / maxHourUnits));
+              return `
+                <div class="area-row">
+                  <div class="area-head">
+                    <strong class="num">${esc(h.label)}</strong>
+                    <span class="muted num">
+                      <strong>${fmtNum(h.units)}</strong> adet · ${fmtNum(h.scans)} okutma · ${fmtNum(h.active_users)} kişi
+                    </span>
+                  </div>
+                  <div class="area-bar-track">
+                    <div class="area-bar-fill" style="width:${pct}%;"></div>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : `<div class="empty-state" style="padding:18px;">Saatlik yoğunluk verisi bulunmuyor.</div>`}
+      </div>
+
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+          <div class="muted" style="font-size:12.5px;font-weight:600;">Eksik Katalog / Tanımsız Barkod Raporu (${gaps.length} ürün)</div>
+          ${gaps.length ? `
+            <div class="pills">
+              ${sum.missing_catalog_count ? `<span class="badge badge-error">Katalogda Yok: ${fmtNum(sum.missing_catalog_count)}</span>` : ""}
+              ${sum.missing_name_count ? `<span class="badge badge-warn">Ad Eksik: ${fmtNum(sum.missing_name_count)}</span>` : ""}
+              ${sum.missing_company_count ? `<span class="badge badge-warn">Firma Eksik: ${fmtNum(sum.missing_company_count)}</span>` : ""}
+              ${sum.missing_group_count ? `<span class="badge badge-neutral">Grup Eksik: ${fmtNum(sum.missing_group_count)}</span>` : ""}
+              ${sum.missing_price_count ? `<span class="badge badge-neutral">Fiyat Eksik: ${fmtNum(sum.missing_price_count)}</span>` : ""}
+            </div>
+          ` : ""}
+        </div>
+        ${gaps.length ? `
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Barkod</th>
+                  <th>Ürün Adı</th>
+                  <th>Tür</th>
+                  <th class="td-right">Sayılan</th>
+                  <th>Eksik Bilgiler</th>
+                  <th>Raflar</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${gaps.map((g) => `
+                  <tr>
+                    <td class="mono">${esc(g.key)}</td>
+                    <td>
+                      <a href="#" class="op-prod-detail" data-key="${esc(g.key)}" style="color:inherit;text-decoration:none;border-bottom:1px dashed var(--border-strong);">
+                        <strong>${esc(g.name || "— İsimsiz —")}</strong>
+                      </a>
+                    </td>
+                    <td>${g.kind === "ilac" ? `<span class="badge badge-primary">İlaç</span>` : `<span class="badge badge-neutral">Ürün</span>`}</td>
+                    <td class="td-right num"><strong>${fmtNum(g.counted)}</strong></td>
+                    <td>
+                      <div class="pills">
+                        ${g.missing_fields.map((f) => `<span class="badge ${f === "Katalogda Yok" ? "badge-error" : "badge-warn"}">${esc(f)}</span>`).join("")}
+                      </div>
+                    </td>
+                    <td style="font-size:12px;">${esc(g.areas || "—")}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        ` : `<div class="alert alert-ok">Sayımda okutulan tüm ürünlerin katalog bilgileri eksiksiz görünüyor.</div>`}
+      </div>
+    `;
+  }
+
   function renderExpiryActionsBody() {
     const sum = expiryActionsData?.summary || {};
     const companies = expiryActionsData?.by_company || [];
@@ -1372,7 +1741,15 @@ export async function render(container, ctx) {
       actions: [
         { label: "Kapat", className: "btn-ghost", onClick: (_, close) => close() },
         {
-          label: "İmzalı Tutanak Yazdır / PDF",
+          label: "Resmi PDF İndir",
+          className: "btn-outline",
+          onClick: () => {
+            downloadFile(`/api/sessions/${sid}/report/export-pdf`, `sayim_tutanagi_${sid}.pdf`)
+              .catch((e) => toast(e.message, "error"));
+          },
+        },
+        {
+          label: "İmzalı Tutanak Yazdır",
           className: "btn-primary",
           onClick: (_, close) => {
             close();

@@ -2,7 +2,7 @@
 import logging
 import time
 
-from flask import Flask, request
+from flask import Flask, g, request
 
 import config
 import db
@@ -55,14 +55,23 @@ def create_app() -> Flask:
             )
             resp.headers["Retry-After"] = "10"
             return resp, status
+        if request.path.startswith("/api/") and request.path != "/api/events":
+            maintenance.enter_request()
+            g._maintenance_tracked = True
         return None
+
+    @flask_app.teardown_request
+    def _release_maintenance_tracking(_exc=None):
+        if getattr(g, "_maintenance_tracked", False):
+            g._maintenance_tracked = False
+            maintenance.exit_request()
 
     @flask_app.after_request
     def _apply_security_headers(response):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
         response.headers.setdefault("Content-Security-Policy", _CSP_POLICY)
         return response
 

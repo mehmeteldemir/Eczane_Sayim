@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 import config
 import db
 import gs1
-from common import now_str
+from core_time import now_str
 from repositories.audit_repository import AuditRepository
 from repositories.product_repository import ProductRepository
 from services.errors import (
