@@ -2,11 +2,15 @@
 import datetime
 import ipaddress
 import os
+import tempfile
+import threading
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+_CERT_LOCK = threading.Lock()
 
 RSA_KEY_SIZE = 2048
 RSA_PUBLIC_EXPONENT = 65537
@@ -32,21 +36,33 @@ def ca_key_path_for(cert_path: str) -> str:
 
 
 def ensure_local_ca(ca_cert_path: str, ca_key_path: str) -> tuple[x509.Certificate, object, bool]:
-    """Yerel kök CA sertifikası ve anahtarını yükler; yoksa üretir."""
-    if os.path.isfile(ca_cert_path) and os.path.isfile(ca_key_path):
-        ca_cert = x509.load_pem_x509_certificate(_read_bytes(ca_cert_path))
-        ca_key = serialization.load_pem_private_key(_read_bytes(ca_key_path), password=None)
-        return ca_cert, ca_key, False
+    """Yerel kök CA sertifikası ve anahtarını yükler; yoksa kilit altında üretir."""
+    with _CERT_LOCK:
+        if os.path.isfile(ca_cert_path) and os.path.isfile(ca_key_path):
+            ca_cert = x509.load_pem_x509_certificate(_read_bytes(ca_cert_path))
+            ca_key = serialization.load_pem_private_key(_read_bytes(ca_key_path), password=None)
+            return ca_cert, ca_key, False
 
-    ca_key = rsa.generate_private_key(public_exponent=RSA_PUBLIC_EXPONENT, key_size=RSA_KEY_SIZE)
-    ca_cert = build_ca_certificate(ca_key)
-    _write_pem(ca_key_path, _private_key_to_pem(ca_key))
-    _write_pem(ca_cert_path, ca_cert.public_bytes(serialization.Encoding.PEM))
-    return ca_cert, ca_key, True
+        ca_key = rsa.generate_private_key(public_exponent=RSA_PUBLIC_EXPONENT, key_size=RSA_KEY_SIZE)
+        ca_cert = build_ca_certificate(ca_key)
+        _write_pem(ca_key_path, _private_key_to_pem(ca_key), is_private=True)
+        _write_pem(ca_cert_path, ca_cert.public_bytes(serialization.Encoding.PEM))
+        return ca_cert, ca_key, True
+
+
+def _ca_name_constraints() -> x509.NameConstraints:
+    permitted = [
+        x509.DNSName("localhost"),
+        x509.IPAddress(ipaddress.IPv4Network("127.0.0.0/8")),
+        x509.IPAddress(ipaddress.IPv4Network("10.0.0.0/8")),
+        x509.IPAddress(ipaddress.IPv4Network("172.16.0.0/12")),
+        x509.IPAddress(ipaddress.IPv4Network("192.168.0.0/16")),
+    ]
+    return x509.NameConstraints(permitted_subtrees=permitted, excluded_subtrees=None)
 
 
 def build_ca_certificate(ca_key) -> x509.Certificate:
-    """Windows, Android ve iOS tarafından güvenilebilecek yerel kök CA sertifikası oluşturur."""
+    """Windows, Android ve iOS tarafından güvenilebilecek kısıtlı yerel kök CA sertifikası oluşturur."""
     subject = x509.Name([
         x509.NameAttribute(NameOID.COMMON_NAME, CA_COMMON_NAME),
         x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Sayim Eczane Stok Sistemi"),
@@ -61,6 +77,7 @@ def build_ca_certificate(ca_key) -> x509.Certificate:
         .not_valid_before(valid_from)
         .not_valid_after(valid_from + datetime.timedelta(days=CA_VALIDITY_DAYS))
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(_ca_name_constraints(), critical=True)
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
@@ -109,18 +126,19 @@ def _cert_matches_ca_and_ips(cert_path: str, ca_cert: x509.Certificate, lan_ips:
 def ensure_self_signed_cert(cert_path: str, key_path: str, lan_ips: list[str]) -> bool:
     """Yerel kök CA ile imzalı sunucu sertifikasını hazırlar; güncel ise yeniden üretmez."""
     ca_cert, ca_key, _ = ensure_local_ca(ca_cert_path_for(cert_path), ca_key_path_for(cert_path))
-    if (
-        os.path.isfile(cert_path)
-        and os.path.isfile(key_path)
-        and _cert_matches_ca_and_ips(cert_path, ca_cert, lan_ips)
-    ):
-        return False
+    with _CERT_LOCK:
+        if (
+            os.path.isfile(cert_path)
+            and os.path.isfile(key_path)
+            and _cert_matches_ca_and_ips(cert_path, ca_cert, lan_ips)
+        ):
+            return False
 
-    private_key = rsa.generate_private_key(public_exponent=RSA_PUBLIC_EXPONENT, key_size=RSA_KEY_SIZE)
-    certificate = build_certificate(private_key, lan_ips, ca_cert=ca_cert, ca_key=ca_key)
-    _write_pem(key_path, _private_key_to_pem(private_key))
-    _write_pem(cert_path, certificate.public_bytes(serialization.Encoding.PEM))
-    return True
+        private_key = rsa.generate_private_key(public_exponent=RSA_PUBLIC_EXPONENT, key_size=RSA_KEY_SIZE)
+        certificate = build_certificate(private_key, lan_ips, ca_cert=ca_cert, ca_key=ca_key)
+        _write_pem(key_path, _private_key_to_pem(private_key), is_private=True)
+        _write_pem(cert_path, certificate.public_bytes(serialization.Encoding.PEM))
+        return True
 
 
 def build_certificate(
@@ -194,9 +212,20 @@ def _read_bytes(path: str) -> bytes:
         return f.read()
 
 
-def _write_pem(path: str, content: bytes) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    temporary_path = path + ".tmp"
-    with open(temporary_path, "wb") as pem_file:
-        pem_file.write(content)
-    os.replace(temporary_path, path)
+def _write_pem(path: str, content: bytes, *, is_private: bool = False) -> None:
+    target_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(target_dir, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix=".cert_", suffix=".tmp", dir=target_dir)
+    try:
+        if os.name == "posix" and is_private:
+            os.chmod(temporary_path, 0o600)
+        with os.fdopen(fd, "wb") as pem_file:
+            pem_file.write(content)
+        os.replace(temporary_path, path)
+    except Exception:
+        if os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                pass
+        raise

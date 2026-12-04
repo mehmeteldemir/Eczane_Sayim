@@ -1,10 +1,15 @@
 """Sayım oturumları, kullanıcı atamaları, raflar ve oturum birleştirme iş kuralları."""
+import logging
+import sqlite3
+
 import db
 import events
 from core_time import now_str
 from repositories.audit_repository import AuditRepository
 from repositories.session_repository import SessionRepository
 from services.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
+
+logger = logging.getLogger("sayim")
 
 STATUSES = ("acik", "kilitli", "kapali")
 ZONE_STATUSES = ("bekliyor", "sayiliyor", "tamamlandi")
@@ -85,9 +90,16 @@ def _set_users(repo: SessionRepository, sid: int, users) -> None:
     repo.replace_users(sid, clean)
 
 
-def _session_dict(repo: SessionRepository, r) -> dict:
+def _session_dict(
+    repo: SessionRepository,
+    r,
+    *,
+    users: list[dict] | None = None,
+    zones: list[dict] | None = None,
+) -> dict:
+    sid = r["id"]
     return {
-        "id": r["id"],
+        "id": sid,
         "name": r["name"],
         "status": r["status"],
         "note": r["note"],
@@ -104,8 +116,8 @@ def _session_dict(repo: SessionRepository, r) -> dict:
         "closed_at": r["closed_at"],
         "scans": r["scans"],
         "units": r["units"],
-        "users": repo.get_users(r["id"]),
-        "zones": repo.get_zones_with_stats(r["id"]),
+        "users": users if users is not None else repo.get_users(sid),
+        "zones": zones if zones is not None else repo.get_zones_with_stats(sid),
     }
 
 
@@ -117,8 +129,10 @@ class SessionService:
         self._repo_cls = repo_cls
         self._audit_cls = audit_cls
 
-    def _conn(self):
-        return self._conn_factory() if self._conn_factory is not None else db.get_conn()
+    def _conn(self, immediate: bool = False):
+        if self._conn_factory is not None:
+            return self._conn_factory()
+        return db.get_conn(immediate=immediate)
 
     @staticmethod
     def can_see(conn, sid: int, user: dict, status: str | None = None) -> bool:
@@ -165,7 +179,18 @@ class SessionService:
                 rows = repo.list_for_sayimci(user["id"], pharmacy_id)
             else:
                 rows = repo.list_all(pharmacy_id)
-            return [_session_dict(repo, r) for r in rows]
+            sids = [r["id"] for r in rows]
+            users_map = repo.get_users_batch(sids)
+            zones_map = repo.get_zones_with_stats_batch(sids)
+            return [
+                _session_dict(
+                    repo,
+                    r,
+                    users=users_map.get(r["id"], []),
+                    zones=zones_map.get(r["id"], []),
+                )
+                for r in rows
+            ]
 
     def get_session(self, sid: int, user: dict) -> dict:
         """Tek sayım oturumunu erişim kontrolüyle getirir."""
@@ -244,6 +269,7 @@ class SessionService:
                         user["id"], "otomatik_yedek", f"oturum={sid} {auto_backup}"
                     )
             except Exception:
+                logger.exception("Oturum kapanışı otomatik yedekleme başarısız (oturum=%s)", sid)
                 auto_backup = None
         events.publish("session_updated", session_id=sid, status=status)
         return auto_backup
@@ -404,6 +430,8 @@ class SessionService:
             raise NotFoundError("Hedef oturum bulunamadı")
         if target["status"] == "kapali" and user["role"] != "admin":
             raise ForbiddenError("Kapalı oturuma birleştirme yapmak için yönetici yetkisi gerekir")
+        if "blind_mode" in target.keys() and target["blind_mode"]:
+            raise ValidationError("Çift kör (blind) hedef oturuma birleştirme yapılamaz")
 
         src_rows = repo.get_by_ids(src_ids)
         src_map = {r["id"]: r for r in src_rows}
@@ -413,6 +441,8 @@ class SessionService:
 
         for s_id in src_ids:
             sr = src_map[s_id]
+            if "blind_mode" in sr.keys() and sr["blind_mode"]:
+                raise ValidationError(f"#{s_id} ({sr['name']}) çift kör (blind) oturum olduğu için birleştirilemez")
             if (
                 target["pharmacy_id"] is not None
                 and sr["pharmacy_id"] is not None
@@ -478,7 +508,7 @@ class SessionService:
         if dry_run:
             return summary
 
-        with self._conn() as conn:
+        with self._conn(immediate=True) as conn:
             repo = self._repo_cls(conn)
             self._validate_merge_targets(repo, sid, src_ids, user)
             live_serials = repo.get_active_serials(sid)
@@ -495,7 +525,10 @@ class SessionService:
                 summary["duplicate_serials_skipped"] = dup_serials
 
             if to_insert:
-                repo.bulk_insert_merged_items(to_insert)
+                try:
+                    repo.bulk_insert_merged_items(to_insert)
+                except sqlite3.IntegrityError:
+                    raise ConflictError("Eşzamanlı okutma nedeniyle mükerrer seri çakışması oluştu; tekrar deneyin")
             self._merge_zones(repo, sid, src_ids)
             if close_sources:
                 repo.close_sessions(src_ids, now_str())

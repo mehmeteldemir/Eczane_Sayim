@@ -46,7 +46,7 @@ export async function render(container, ctx) {
       body: `
         <div class="form-row">
           <div class="field">
-            <input id="imp-search" type="search" placeholder="Barkod veya ürün adı ara...">
+            <input id="imp-search" type="search" aria-label="Stok içeriğinde ara" placeholder="Barkod veya ürün adı ara...">
           </div>
           <button id="imp-search-btn" type="button" class="btn btn-outline">Ara</button>
         </div>

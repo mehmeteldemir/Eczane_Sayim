@@ -1,5 +1,7 @@
 """Ürün kataloğu ve alternatif barkodlar için veri erişim katmanı."""
 
+from services.domain_constants import REG_TYPES, VALID_PRODUCT_KINDS
+
 _PRODUCT_COLS = (
     "key, name, kind, grp, company, price, price_updated_at, reg_type, cold_chain, created_at"
 )
@@ -27,6 +29,42 @@ class ProductRepository:
 
     def __init__(self, connection):
         self._connection = connection
+
+    @staticmethod
+    def build_filter(filters: dict) -> tuple[str, list]:
+        """Ürün filtre parametrelerinden SQL WHERE cümlesi ve parametrelerini üretir."""
+        q = filters.get("q", "")
+        kind = filters.get("kind", "")
+        has_price = filters.get("has_price", "")
+        reg_type = filters.get("reg_type", "")
+        cold_chain = filters.get("cold_chain", "")
+        special = filters.get("special", "")
+        where, params = [], []
+        if kind in VALID_PRODUCT_KINDS:
+            where.append("p.kind = ?")
+            params.append(kind)
+        if has_price == "1":
+            where.append("p.price IS NOT NULL")
+        elif has_price == "0":
+            where.append("p.price IS NULL")
+        if reg_type in REG_TYPES:
+            where.append("p.reg_type = ?")
+            params.append(reg_type)
+        if cold_chain == "1":
+            where.append("p.cold_chain = 1")
+        elif cold_chain == "0":
+            where.append("p.cold_chain = 0")
+        if special == "1":
+            where.append("(p.reg_type <> 'normal' OR p.cold_chain = 1)")
+        if q:
+            like = f"%{q}%"
+            where.append(
+                "(p.key LIKE ? OR p.name LIKE ? OR p.grp LIKE ? OR p.company LIKE ? "
+                "OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.key = p.key AND pb.barcode LIKE ?))"
+            )
+            params.extend([like, like, like, like, like])
+        w_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        return w_sql, params
 
     def count_filtered(self, w_sql: str, params: list) -> int:
         """Filtreye uyan ürün sayısını döner."""
@@ -149,6 +187,35 @@ class ProductRepository:
             deleted_count += cur.rowcount
         return deleted_count
 
+    def get_existing_by_keys(self, keys: list[str]) -> dict:
+        """Verilen anahtar listesi için mevcut ürünleri 500'lük parçalar halinde döner."""
+        out = {}
+        unique_keys = list(dict.fromkeys(keys))
+        for idx in range(0, len(unique_keys), 500):
+            chunk = unique_keys[idx:idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            for r in self._connection.execute(
+                f"SELECT key, name, kind, grp, company, price, price_updated_at, reg_type, cold_chain "
+                f"FROM products WHERE key IN ({ph})",
+                chunk,
+            ).fetchall():
+                out[r["key"]] = r
+        return out
+
+    def get_barcodes_by_codes(self, codes: list[str]) -> dict[str, str]:
+        """Verilen barkod listesi için alternatif barkod -> ana anahtar eşlemesini döner."""
+        out: dict[str, str] = {}
+        unique_codes = list(dict.fromkeys(codes))
+        for idx in range(0, len(unique_codes), 500):
+            chunk = unique_codes[idx:idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            for r in self._connection.execute(
+                f"SELECT barcode, key FROM product_barcodes WHERE barcode IN ({ph})",
+                chunk,
+            ).fetchall():
+                out[r["barcode"]] = r["key"]
+        return out
+
     def get_all_for_import(self) -> dict:
         """Katalog içe aktarma karşılaştırması için tüm ürünleri döner."""
         return {
@@ -169,7 +236,7 @@ class ProductRepository:
         """Katalog içe aktarmada yeni ürünleri toplu ekler."""
         self._connection.executemany(
             "INSERT INTO products(key, name, kind, grp, company, price, price_updated_at, reg_type, cold_chain) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO NOTHING",
             rows,
         )
 

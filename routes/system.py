@@ -1,11 +1,15 @@
 """Sistem, yedekleme, ayarlar, dashboard ve SSE canlı akış HTTP uç noktaları."""
+from functools import lru_cache
+from pathlib import Path
 import queue
 import sys
 import time
 
 from flask import Blueprint, Response, current_app, g, render_template, request, send_file, stream_with_context
 
+import config
 import events
+import maintenance
 from common import err, login_required, now_str, ok
 from services.auth_service import AuthService
 from services.dashboard_service import DashboardService
@@ -16,19 +20,37 @@ _system_service = SystemService()
 _dashboard_service = DashboardService()
 _auth_service = AuthService()
 
-DEFAULT_SSE_TOKEN_RECHECK_SEC = 30.0
-
 
 def _sse_recheck_interval() -> float:
     app_mod = sys.modules.get("app")
     if app_mod is not None and hasattr(app_mod, "SSE_TOKEN_RECHECK_SEC"):
         return float(app_mod.SSE_TOKEN_RECHECK_SEC)
-    return DEFAULT_SSE_TOKEN_RECHECK_SEC
+    return float(config.SSE_TOKEN_RECHECK_SEC)
+
+
+@lru_cache(maxsize=1)
+def _asset_version() -> str:
+    """Statik CSS/JS dosyalarının en güncel değişiklik zamanından önbellek sürümü üretir."""
+    static_root = Path(config.BASE_DIR) / "static"
+    latest = 0
+    for sub in ("css", "js"):
+        base = static_root / sub
+        if not base.exists():
+            continue
+        for p in base.rglob("*"):
+            if p.is_file():
+                try:
+                    mtime = int(p.stat().st_mtime)
+                    if mtime > latest:
+                        latest = mtime
+                except OSError:
+                    continue
+    return str(latest or 1)
 
 
 @bp.get("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", asset_version=_asset_version())
 
 
 @bp.get("/api/health")
@@ -151,12 +173,15 @@ def _resolve_sse_token() -> tuple[str | None, int, str]:
     if request.args.get("token"):
         return None, 401, "Güvenlik gereği token URL parametresiyle taşınamaz; /api/events/ticket kullanın"
     ticket = (request.args.get("ticket") or "").strip()
-    if not ticket:
-        return None, 401, "Oturum gerekli"
-    consumed = events.consume_ticket(ticket)
-    if not consumed:
-        return None, 401, "SSE bileti geçersiz, süresi dolmuş veya daha önce kullanılmış"
-    return consumed[0], 200, ""
+    if ticket:
+        consumed = events.consume_ticket(ticket)
+        if not consumed:
+            return None, 401, "SSE bileti geçersiz, süresi dolmuş veya daha önce kullanılmış"
+        return consumed[0], 200, ""
+    cookie_token = (request.cookies.get(config.SESSION_COOKIE_NAME) or "").strip()
+    if cookie_token:
+        return cookie_token, 200, ""
+    return None, 401, "Oturum gerekli"
 
 
 def _drain_pending_sse(q: queue.Queue, filter_sid: int | None):
@@ -181,6 +206,9 @@ def _sse_stream(token: str, filter_sid: int | None, once: bool):
 
         last_auth_check = time.monotonic()
         while True:
+            if maintenance.is_active():
+                yield events.format_sse("closed", {"ok": False, "reason": "maintenance"})
+                return
             recheck_sec = _sse_recheck_interval()
             try:
                 msg = q.get(timeout=15.0)
@@ -188,6 +216,10 @@ def _sse_stream(token: str, filter_sid: int | None, once: bool):
             except queue.Empty:
                 msg = None
                 is_keepalive = True
+
+            if msg is events.EVICTED:
+                yield events.format_sse("closed", {"ok": False, "reason": "evicted"})
+                return
 
             now_mono = time.monotonic()
             if now_mono - last_auth_check >= recheck_sec:

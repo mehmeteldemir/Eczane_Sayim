@@ -1,5 +1,5 @@
 import { apiFetch } from "../api.js";
-import { confirmModal, esc, fmtDateTime, icons, openModal, renderSkeleton, toast } from "../ui.js";
+import { confirmModal, copyText, esc, fmtDateTime, icons, openModal, renderSkeleton, toast } from "../ui.js";
 
 const ROLE_LABELS = {
   admin: { label: "Yönetici", cls: "badge-primary" },
@@ -35,7 +35,7 @@ export async function render(container, ctx) {
       onMount: (root) => {
         root.querySelector("#copy-tmp-pw").onclick = async () => {
           try {
-            await navigator.clipboard.writeText(tempPwd);
+            await copyText(tempPwd);
             toast("Şifre panoya kopyalandı", "ok");
           } catch {
             toast("Kopyalamak için metni seçin", "warn");
@@ -249,7 +249,7 @@ export async function render(container, ctx) {
             <div class="soft" style="font-size:12.5px;">Sayımcı, yetkili ve yönetici hesaplarını yönetin.</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <input id="u-search" type="search" value="${esc(searchQuery)}" placeholder="Kullanıcı veya ad soyad ara..." style="width:220px;">
+            <input id="u-search" type="search" aria-label="Kullanıcı ara" value="${esc(searchQuery)}" placeholder="Kullanıcı veya ad soyad ara..." style="width:220px;">
             <button id="u-refresh" type="button" class="btn btn-outline">${icons.refresh} Yenile</button>
             <button id="u-new" type="button" class="btn btn-primary">${icons.plus} Yeni Kullanıcı</button>
           </div>

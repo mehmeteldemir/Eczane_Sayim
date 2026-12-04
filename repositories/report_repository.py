@@ -151,6 +151,23 @@ class ReportRepository:
             (sid, key),
         ).fetchone()
 
+    def get_blind_product_agg(self, sid: int, key: str):
+        """Çift kör modda tek ürünün 1. ve 2. tur toplamlarını döner."""
+        return self._connection.execute(
+            "SELECT COALESCE(SUM(CASE WHEN count_pass=1 THEN qty ELSE 0 END), 0) AS p1_qty, "
+            "COALESCE(SUM(CASE WHEN count_pass=2 THEN qty ELSE 0 END), 0) AS p2_qty, "
+            "COALESCE(SUM(CASE WHEN kind='ilac' THEN 1 ELSE 0 END), 0) AS drugs "
+            "FROM count_items WHERE session_id=? AND key=? AND deleted=0",
+            (sid, key),
+        ).fetchone()
+
+    def get_blind_resolution(self, sid: int, key: str):
+        """Tek ürünün çift kör hakem onayını döner."""
+        return self._connection.execute(
+            "SELECT resolved_qty FROM blind_resolutions WHERE session_id=? AND key=?",
+            (sid, key),
+        ).fetchone()
+
     def get_product_user_area_breakdown(self, sid: int, key: str):
         """Ürün detayında kullanıcı ve raf dağılımını döner."""
         return self._connection.execute(

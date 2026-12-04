@@ -7,9 +7,10 @@ import db
 from repositories.audit_repository import AuditRepository
 from repositories.user_repository import UserRepository
 from services.auth_service import password_error, public_user, temp_password
+from services.domain_constants import VALID_ROLES
 from services.errors import ConflictError, NotFoundError, ValidationError
 
-ROLES = ("admin", "yetkili", "sayimci")
+ROLES = VALID_ROLES
 USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 
 

@@ -87,6 +87,23 @@ class UserRepository:
             (failed_logins, locked_until, uid),
         )
 
+    def record_login_failure_atomic(self, uid: int, max_failed: int, locked_until: str) -> bool:
+        """Başarısız giriş sayacını SQL içinde atomik artırır; kilitlendiyse True döner."""
+        cur = self._connection.execute(
+            "UPDATE users SET "
+            "failed_logins = CASE WHEN failed_logins + 1 >= ? THEN 0 ELSE failed_logins + 1 END, "
+            "locked_until = CASE WHEN failed_logins + 1 >= ? THEN ? ELSE locked_until END "
+            "WHERE id = ?",
+            (max_failed, max_failed, locked_until, uid),
+        )
+        if cur.rowcount == 0:
+            return False
+        row = self._connection.execute(
+            "SELECT failed_logins, locked_until FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        return bool(row and row["failed_logins"] == 0 and row["locked_until"] == locked_until)
+
     def clear_login_failures(self, uid: int) -> None:
         """Başarısız giriş sayacını ve kilidi temizler."""
         self._connection.execute(

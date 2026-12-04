@@ -69,10 +69,16 @@ export async function createCameraScanner({
     audio: false,
   });
 
-  videoEl.srcObject = stream;
-  videoEl.setAttribute("playsinline", "true");
-  videoEl.muted = true;
-  await videoEl.play();
+  try {
+    videoEl.srcObject = stream;
+    videoEl.setAttribute("playsinline", "true");
+    videoEl.muted = true;
+    await videoEl.play();
+  } catch (err) {
+    stream.getTracks().forEach((t) => t.stop());
+    videoEl.srcObject = null;
+    throw err;
+  }
 
   const [track] = stream.getVideoTracks();
   const caps = typeof track?.getCapabilities === "function" ? track.getCapabilities() : {};

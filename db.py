@@ -1,21 +1,31 @@
+import logging
 import os
 import re
 import secrets
 import shutil
 import sqlite3
 import string
+import threading
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 
 from werkzeug.security import generate_password_hash
 
 import config
 
+logger = logging.getLogger("sayim")
+
 _BACKUP_RE = re.compile(r"^sayim_\d{8}_\d{6}(?:_\d{1,3})?\.db$")
+_BACKUP_LOCK = threading.Lock()
 
 
-def _backup_sort_key(name: str):
+def backup_sort_key(name: str):
     return (name[:21], int(name[22:-3]) if len(name) > 24 else 0)
+
+
+_backup_sort_key = backup_sort_key
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -147,6 +157,13 @@ CREATE INDEX IF NOT EXISTS ix_products_kind ON products(kind);
 CREATE INDEX IF NOT EXISTS ix_product_barcodes_key ON product_barcodes(key);
 CREATE INDEX IF NOT EXISTS ix_count_session_del_created ON count_items(session_id, deleted, created_at);
 CREATE INDEX IF NOT EXISTS ix_count_created_del ON count_items(created_at, deleted);
+CREATE INDEX IF NOT EXISTS ix_sessions_status ON count_sessions(status);
+CREATE INDEX IF NOT EXISTS ix_sessions_stock_import ON count_sessions(stock_import_id);
+CREATE INDEX IF NOT EXISTS ix_count_session_del_key ON count_items(session_id, deleted, key);
+CREATE INDEX IF NOT EXISTS ix_count_session_del_expiry ON count_items(session_id, deleted, expiry) WHERE expiry IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_count_session_del_area ON count_items(session_id, deleted, area);
+CREATE INDEX IF NOT EXISTS ix_count_user ON count_items(user_id);
+CREATE INDEX IF NOT EXISTS ix_session_users_user ON session_users(user_id);
 
 CREATE TABLE IF NOT EXISTS session_zones (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,11 +229,12 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS ix_audit_created ON audit_log(created_at);
+CREATE INDEX IF NOT EXISTS ix_audit_action_id ON audit_log(action, id);
 """
 
 
-def connect():
-    conn = sqlite3.connect(config.DB_PATH, timeout=30)
+def connect(isolation_level: str | None = ""):
+    conn = sqlite3.connect(config.DB_PATH, timeout=30, isolation_level=isolation_level)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA synchronous = NORMAL")
@@ -227,13 +245,30 @@ def connect():
 
 
 @contextmanager
-def get_conn():
-    conn = connect()
+def get_conn(immediate: bool = False):
+    if immediate:
+        try:
+            conn = connect(isolation_level=None)
+        except TypeError:
+            conn = connect()
+            conn.isolation_level = None
+    else:
+        conn = connect()
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
+        if immediate:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        else:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if immediate:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        else:
+            conn.rollback()
         raise
     finally:
         conn.close()
@@ -310,7 +345,7 @@ def _migrate(conn):
     _migrate_token_hashes(conn)
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _migrate_token_hashes(conn):
@@ -347,51 +382,52 @@ def init_db():
 
 
 def create_backup(now_dt: datetime | None = None) -> dict:
-    os.makedirs(config.BACKUP_DIR, exist_ok=True)
-    ref_dt = now_dt or datetime.now()
-    base = f"sayim_{ref_dt:%Y%m%d_%H%M%S}"
-    fname = f"{base}.db"
-    dst_path = os.path.join(config.BACKUP_DIR, fname)
-    suffix = 1
-    while os.path.exists(dst_path):
-        fname = f"{base}_{suffix}.db"
+    with _BACKUP_LOCK:
+        os.makedirs(config.BACKUP_DIR, exist_ok=True)
+        ref_dt = now_dt or datetime.now()
+        base = f"sayim_{ref_dt:%Y%m%d_%H%M%S}"
+        fname = f"{base}.db"
         dst_path = os.path.join(config.BACKUP_DIR, fname)
-        suffix += 1
-    tmp_path = dst_path + ".tmp"
-    src = connect()
-    try:
-        dst = sqlite3.connect(tmp_path)
+        suffix = 1
+        while os.path.exists(dst_path):
+            fname = f"{base}_{suffix}.db"
+            dst_path = os.path.join(config.BACKUP_DIR, fname)
+            suffix += 1
+        tmp_path = f"{dst_path}.{uuid.uuid4().hex[:8]}.tmp"
+        src = connect()
         try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
-    os.replace(tmp_path, dst_path)
-    if now_dt is not None:
-        ts = ref_dt.timestamp()
-        os.utime(dst_path, (ts, ts))
-
-    keep = max(int(config.BACKUP_KEEP), 1)
-    files = sorted(
-        (f for f in os.listdir(config.BACKUP_DIR) if _BACKUP_RE.match(f)),
-        key=_backup_sort_key,
-    )
-    if len(files) > keep:
-        for old in files[:len(files) - keep]:
+            dst = sqlite3.connect(tmp_path)
             try:
-                os.remove(os.path.join(config.BACKUP_DIR, old))
-            except OSError:
-                pass
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        os.replace(tmp_path, dst_path)
+        if now_dt is not None:
+            ts = ref_dt.timestamp()
+            os.utime(dst_path, (ts, ts))
 
-    sync_info = sync_backup_to_external_dir(fname)
+        keep = max(int(config.BACKUP_KEEP), 1)
+        files = sorted(
+            (f for f in os.listdir(config.BACKUP_DIR) if _BACKUP_RE.match(f)),
+            key=backup_sort_key,
+        )
+        if len(files) > keep:
+            for old in files[:len(files) - keep]:
+                try:
+                    os.remove(os.path.join(config.BACKUP_DIR, old))
+                except OSError:
+                    pass
 
-    return {
-        "filename": fname,
-        "size": os.path.getsize(dst_path),
-        "created_at": ref_dt.strftime("%Y-%m-%d %H:%M:%S"),
-        "sync": sync_info,
-    }
+        sync_info = _sync_backup_locked(fname)
+
+        return {
+            "filename": fname,
+            "size": os.path.getsize(dst_path),
+            "created_at": ref_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "sync": sync_info,
+        }
 
 
 def sync_backup_to_external_dir(
@@ -400,22 +436,36 @@ def sync_backup_to_external_dir(
     keep: int | None = None,
 ) -> dict:
     """Alınan yedeği harici klasöre (ör. Google Drive senkron klasörü) atomik olarak kopyalar."""
+    with _BACKUP_LOCK:
+        return _sync_backup_locked(filename, sync_dir=sync_dir, keep=keep)
+
+
+def _sync_backup_locked(
+    filename: str,
+    sync_dir: str | None = None,
+    keep: int | None = None,
+) -> dict:
     target_dir = (config.BACKUP_SYNC_DIR if sync_dir is None else sync_dir or "").strip()
     if not target_dir:
         return {"enabled": False, "synced": False, "path": None, "error": None}
     if not _BACKUP_RE.match(filename or ""):
         return {"enabled": True, "synced": False, "path": None, "error": "Geçersiz yedek dosya adı"}
 
-    src_dir = os.path.abspath(config.BACKUP_DIR)
-    src_path = os.path.abspath(os.path.join(src_dir, filename))
-    dst_dir = os.path.abspath(target_dir)
+    try:
+        target_dir = config.validate_backup_sync_dir(target_dir)
+    except ValueError as exc:
+        return {"enabled": True, "synced": False, "path": None, "error": str(exc)}
+
+    src_dir = os.path.realpath(os.path.abspath(config.BACKUP_DIR))
+    src_path = os.path.realpath(os.path.abspath(os.path.join(src_dir, filename)))
+    dst_dir = os.path.realpath(os.path.abspath(target_dir))
     if not os.path.isfile(src_path):
         return {"enabled": True, "synced": False, "path": None, "error": "Kaynak yedek bulunamadı"}
     if os.path.normcase(src_dir) == os.path.normcase(dst_dir):
         return {"enabled": True, "synced": True, "path": src_path, "skipped": True, "error": None}
 
     dst_path = os.path.join(dst_dir, filename)
-    tmp_path = dst_path + ".tmp"
+    tmp_path = f"{dst_path}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         os.makedirs(dst_dir, exist_ok=True)
         shutil.copy2(src_path, tmp_path)
@@ -433,13 +483,14 @@ def sync_backup_to_external_dir(
                 except OSError:
                     pass
         return {"enabled": True, "synced": True, "path": dst_path, "error": None}
-    except OSError as exc:
+    except OSError:
+        logger.exception("Harici yedek klasörüne kopyalama başarısız: %s", dst_dir)
         try:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
         except OSError:
             pass
-        return {"enabled": True, "synced": False, "path": dst_path, "error": str(exc)}
+        return {"enabled": True, "synced": False, "path": dst_path, "error": "Harici klasöre yazılamadı"}
 
 
 def detect_google_drive_dirs() -> list[dict]:
@@ -499,17 +550,25 @@ def list_backups() -> list[dict]:
     return out
 
 
+def _resolve_safe_backup_file(filename: str) -> str:
+    if not _BACKUP_RE.match(filename or ""):
+        raise ValueError("Geçersiz yedek dosya adı")
+    backup_dir = os.path.realpath(os.path.abspath(config.BACKUP_DIR))
+    raw_target = os.path.join(backup_dir, filename)
+    if os.path.islink(raw_target):
+        raise ValueError("Geçersiz yedek dosyası")
+    target_path = os.path.realpath(os.path.abspath(raw_target))
+    if os.path.commonpath([backup_dir, target_path]) != backup_dir or not os.path.isfile(target_path):
+        raise FileNotFoundError("Yedek bulunamadı")
+    return target_path
+
+
 def restore_backup(
     filename: str,
     *,
     preserve_token: tuple[str, int, str] | None = None,
 ) -> dict:
-    if not _BACKUP_RE.match(filename or ""):
-        raise ValueError("Geçersiz yedek dosya adı")
-    backup_dir = os.path.abspath(config.BACKUP_DIR)
-    src_path = os.path.abspath(os.path.join(backup_dir, filename))
-    if os.path.commonpath([backup_dir, src_path]) != backup_dir or not os.path.isfile(src_path):
-        raise FileNotFoundError("Yedek bulunamadı")
+    src_path = _resolve_safe_backup_file(filename)
 
     required_tables = {"users", "count_sessions", "count_items", "products"}
     try:
@@ -547,6 +606,7 @@ def restore_backup(
         conn.execute("PRAGMA journal_mode = WAL")
         _migrate(conn)
         conn.executescript(SCHEMA)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("DELETE FROM tokens")
         if preserve_token is not None:
             token_hash, user_id, expires_at = preserve_token
@@ -564,34 +624,25 @@ def restore_backup(
 
 
 def delete_backup(filename: str) -> dict:
-    if not _BACKUP_RE.match(filename or ""):
-        raise ValueError("Geçersiz yedek dosya adı")
-    backup_dir = os.path.abspath(config.BACKUP_DIR)
-    target_path = os.path.abspath(os.path.join(backup_dir, filename))
-    if os.path.commonpath([backup_dir, target_path]) != backup_dir or not os.path.isfile(target_path):
-        raise FileNotFoundError("Yedek bulunamadı")
+    target_path = _resolve_safe_backup_file(filename)
     os.remove(target_path)
     return {"deleted": filename}
 
 
 def check_integrity(filename: str | None = None) -> dict:
     if filename is None:
-        target_path = os.path.abspath(config.DB_PATH)
+        target_path = os.path.realpath(os.path.abspath(config.DB_PATH))
         target_label = os.path.basename(target_path)
     else:
-        if not _BACKUP_RE.match(filename or ""):
-            raise ValueError("Geçersiz yedek dosya adı")
-        backup_dir = os.path.abspath(config.BACKUP_DIR)
-        target_path = os.path.abspath(os.path.join(backup_dir, filename))
-        if os.path.commonpath([backup_dir, target_path]) != backup_dir or not os.path.isfile(target_path):
-            raise FileNotFoundError("Yedek bulunamadı")
+        target_path = _resolve_safe_backup_file(filename)
         target_label = filename
 
     if not os.path.isfile(target_path):
         raise FileNotFoundError("Veritabanı dosyası bulunamadı")
 
     size = os.path.getsize(target_path)
-    chk = sqlite3.connect(f"file:{target_path}?mode=ro", uri=True, timeout=15)
+    ro_uri = Path(target_path).as_uri() + "?mode=ro"
+    chk = sqlite3.connect(ro_uri, uri=True, timeout=15)
     try:
         rows = [r[0] for r in chk.execute("PRAGMA integrity_check(20)").fetchall()]
         is_ok = rows == ["ok"]
@@ -616,6 +667,43 @@ def check_integrity(filename: str | None = None) -> dict:
         "counts": counts,
         "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def export_clean_catalog_db(src_db_path: str, dst_db_path: str) -> None:
+    """Kullanıcı/oturum/eczane verisi olmadan yalnızca ürün kataloğunu içeren temiz veritabanı üretir."""
+    src_real = os.path.realpath(os.path.abspath(src_db_path))
+    if not os.path.isfile(src_real):
+        raise FileNotFoundError("Kaynak veritabanı bulunamadı")
+    dst_real = os.path.realpath(os.path.abspath(dst_db_path))
+    os.makedirs(os.path.dirname(dst_real), exist_ok=True)
+    if os.path.exists(dst_real):
+        os.remove(dst_real)
+
+    src = sqlite3.connect(Path(src_real).as_uri() + "?mode=ro", uri=True, timeout=15)
+    try:
+        products = src.execute(
+            "SELECT key, name, kind, grp, company, price, price_updated_at, reg_type, cold_chain, created_at "
+            "FROM products"
+        ).fetchall()
+        barcodes = src.execute("SELECT barcode, key FROM product_barcodes").fetchall()
+    finally:
+        src.close()
+
+    dst = sqlite3.connect(dst_real, timeout=15)
+    try:
+        dst.executescript(SCHEMA)
+        dst.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        if products:
+            dst.executemany(
+                "INSERT INTO products(key, name, kind, grp, company, price, price_updated_at, "
+                "reg_type, cold_chain, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                products,
+            )
+        if barcodes:
+            dst.executemany("INSERT INTO product_barcodes(barcode, key) VALUES (?,?)", barcodes)
+        dst.commit()
+    finally:
+        dst.close()
 
 
 if __name__ == "__main__":

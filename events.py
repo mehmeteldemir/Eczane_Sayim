@@ -14,6 +14,7 @@ _MAX_ACTIVE_TICKETS = 256
 _lock = threading.Lock()
 _subscribers: list[queue.Queue] = []
 _seq = 0
+EVICTED = object()
 
 _ticket_lock = threading.Lock()
 _tickets: dict[str, tuple[str, int, float]] = {}
@@ -85,6 +86,14 @@ def publish(event_type: str, session_id: int | None = None, **extra) -> int:
         for dq in dead:
             if dq in _subscribers:
                 _subscribers.remove(dq)
+            try:
+                dq.put_nowait(EVICTED)
+            except queue.Full:
+                try:
+                    dq.get_nowait()
+                    dq.put_nowait(EVICTED)
+                except Exception:
+                    pass
     return seq_id
 
 

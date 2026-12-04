@@ -43,8 +43,6 @@ error_report_limit = 200
 # Stok dosyasında aynı barkod tekrarı: topla | son | hata
 stock_dup_policy = topla
 empty_qty_as_zero = true
-# Stok adetleri ve sayim adetleri her zaman 0 veya pozitif tam sayi olmalidir
-allow_negative_stock = false
 
 # --- Rapor ve eşikler ---
 diff_tolerance_pct = 0.0

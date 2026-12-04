@@ -62,13 +62,32 @@ class SessionRepository:
 
     def get_users(self, sid: int) -> list[dict]:
         """Oturuma atanmış kullanıcıları döner."""
-        rows = self._connection.execute(
-            "SELECT su.user_id AS id, u.username, u.full_name, su.area, su.count_pass "
-            "FROM session_users su JOIN users u ON u.id = su.user_id "
-            "WHERE su.session_id = ?",
-            (sid,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return self.get_users_batch([sid]).get(sid, [])
+
+    def get_users_batch(self, session_ids: list[int]) -> dict[int, list[dict]]:
+        """Birden çok oturuma atanmış kullanıcıları tek sorguda döner."""
+        if not session_ids:
+            return {}
+        out: dict[int, list[dict]] = {sid: [] for sid in session_ids}
+        for idx in range(0, len(session_ids), 500):
+            chunk = session_ids[idx:idx + 500]
+            ph_marks = ",".join("?" for _ in chunk)
+            rows = self._connection.execute(
+                f"SELECT su.session_id, su.user_id AS id, u.username, u.full_name, su.area, su.count_pass "
+                f"FROM session_users su JOIN users u ON u.id = su.user_id "
+                f"WHERE su.session_id IN ({ph_marks})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                sid = r["session_id"]
+                out.setdefault(sid, []).append({
+                    "id": r["id"],
+                    "username": r["username"],
+                    "full_name": r["full_name"],
+                    "area": r["area"],
+                    "count_pass": r["count_pass"],
+                })
+        return out
 
     def get_active_user(self, uid: int):
         """Kullanıcının aktiflik bilgisini döner."""
@@ -110,36 +129,46 @@ class SessionRepository:
 
     def get_zones_with_stats(self, sid: int) -> list[dict]:
         """Oturum raflarını okutma/adet istatistikleriyle döner."""
-        stats = {
-            r["area"]: {"scans": r["scans"], "units": r["units"]}
+        return self.get_zones_with_stats_batch([sid]).get(sid, [])
+
+    def get_zones_with_stats_batch(self, session_ids: list[int]) -> dict[int, list[dict]]:
+        """Birden çok oturumun raflarını ve istatistiklerini toplu sorgularla döner."""
+        if not session_ids:
+            return {}
+        out: dict[int, list[dict]] = {sid: [] for sid in session_ids}
+        stats: dict[tuple[int, str], dict] = {}
+        for idx in range(0, len(session_ids), 500):
+            chunk = session_ids[idx:idx + 500]
+            ph_marks = ",".join("?" for _ in chunk)
             for r in self._connection.execute(
-                "SELECT area, COUNT(*) AS scans, COALESCE(SUM(qty), 0) AS units "
-                "FROM count_items WHERE session_id=? AND deleted=0 AND area IS NOT NULL AND area <> '' "
-                "GROUP BY area",
-                (sid,),
-            )
-        }
-        rows = self._connection.execute(
-            "SELECT sz.id, sz.name, sz.status, sz.completed_by, sz.completed_at, "
-            "u.username AS completed_by_username, u.full_name AS completed_by_full_name "
-            "FROM session_zones sz LEFT JOIN users u ON u.id = sz.completed_by "
-            "WHERE sz.session_id=? ORDER BY sz.sort_order, sz.id",
-            (sid,),
-        ).fetchall()
-        out = []
-        for r in rows:
-            st = stats.get(r["name"], {"scans": 0, "units": 0})
-            comp_name = r["completed_by_full_name"] or r["completed_by_username"] or ""
-            out.append({
-                "id": r["id"],
-                "name": r["name"],
-                "status": r["status"],
-                "scans": st["scans"],
-                "units": st["units"],
-                "completed_by": r["completed_by"],
-                "completed_by_name": comp_name,
-                "completed_at": r["completed_at"] or "",
-            })
+                f"SELECT session_id, area, COUNT(*) AS scans, COALESCE(SUM(qty), 0) AS units "
+                f"FROM count_items WHERE session_id IN ({ph_marks}) AND deleted=0 "
+                f"AND area IS NOT NULL AND area <> '' GROUP BY session_id, area",
+                chunk,
+            ):
+                stats[(r["session_id"], r["area"])] = {"scans": r["scans"], "units": r["units"]}
+
+            rows = self._connection.execute(
+                f"SELECT sz.session_id, sz.id, sz.name, sz.status, sz.completed_by, sz.completed_at, "
+                f"u.username AS completed_by_username, u.full_name AS completed_by_full_name "
+                f"FROM session_zones sz LEFT JOIN users u ON u.id = sz.completed_by "
+                f"WHERE sz.session_id IN ({ph_marks}) ORDER BY sz.session_id, sz.sort_order, sz.id",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                sid = r["session_id"]
+                st = stats.get((sid, r["name"]), {"scans": 0, "units": 0})
+                comp_name = r["completed_by_full_name"] or r["completed_by_username"] or ""
+                out.setdefault(sid, []).append({
+                    "id": r["id"],
+                    "name": r["name"],
+                    "status": r["status"],
+                    "scans": st["scans"],
+                    "units": st["units"],
+                    "completed_by": r["completed_by"],
+                    "completed_by_name": comp_name,
+                    "completed_at": r["completed_at"] or "",
+                })
         return out
 
     def get_zones_raw(self, sid: int):

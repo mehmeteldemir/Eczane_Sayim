@@ -60,3 +60,24 @@ def test_build_url_httpsKapali_httpAdresDoner(monkeypatch):
     url = server.build_url("10.0.0.5")
 
     assert url == "http://10.0.0.5:5000"
+
+
+def test_local_ca_name_constraints_ve_sertifika_endpoint_guvenligi(tmp_path, monkeypatch):
+    import app as flask_app
+    import config
+
+    ca_cert_path = str(tmp_path / "sayim_ca.crt")
+    ca_key_path = str(tmp_path / "sayim_ca.key")
+    ca_cert, _, created = certs.ensure_local_ca(ca_cert_path, ca_key_path)
+    assert created is True
+    nc = ca_cert.extensions.get_extension_for_class(x509.NameConstraints).value
+    assert x509.DNSName("localhost") in nc.permitted_subtrees
+    assert ipaddress.IPv4Network("192.168.0.0/16") in [
+        sub.value for sub in nc.permitted_subtrees if isinstance(sub, x509.IPAddress)
+    ]
+
+    monkeypatch.setattr(config, "HTTPS_ENABLED", False)
+    monkeypatch.setattr(config, "SSL_CERT_FILE", str(tmp_path / "sayim_cert.pem"))
+    flask_app.app.config["TESTING"] = True
+    client = flask_app.app.test_client()
+    assert client.get("/sertifika.crt").status_code == 404

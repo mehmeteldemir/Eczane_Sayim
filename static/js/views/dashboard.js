@@ -1,32 +1,5 @@
 import { apiFetch, subscribeServerEvents } from "../api.js";
-import { esc, fmtDateTime, fmtNum, icons, renderSkeleton, toast } from "../ui.js";
-
-function formatClock(serverTime) {
-  if (serverTime && serverTime.length >= 19) return serverTime.slice(11, 19);
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-function isModalOpen() {
-  const modal = document.getElementById("modal-root");
-  return Boolean(modal && !modal.classList.contains("hidden"));
-}
-
-async function copyText(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand("copy");
-  ta.remove();
-}
+import { copyText, esc, fmtDateTime, fmtNum, formatClock, icons, isModalOpen, renderSkeleton, toast } from "../ui.js";
 
 export async function render(container, ctx) {
   if (ctx.user?.role === "sayimci") {

@@ -20,7 +20,7 @@ from services.system_service import (  # noqa: F401
 
 logger = logging.getLogger("sayim")
 
-SSE_TOKEN_RECHECK_SEC = 30.0
+SSE_TOKEN_RECHECK_SEC = config.SSE_TOKEN_RECHECK_SEC
 
 _CSP_POLICY = (
     "default-src 'self'; "
@@ -48,15 +48,23 @@ def create_app() -> Flask:
 
     @flask_app.before_request
     def _block_during_maintenance():
-        if maintenance.is_active() and request.path.startswith("/api/"):
-            resp, status = err(
-                "Sistem bakımda (yedek geri yükleniyor). Lütfen birazdan tekrar deneyin.",
-                503,
-            )
-            resp.headers["Retry-After"] = "10"
-            return resp, status
-        if request.path.startswith("/api/") and request.path != "/api/events":
-            maintenance.enter_request()
+        if request.path.startswith("/api/"):
+            if request.path == "/api/events":
+                if maintenance.is_active():
+                    resp, status = err(
+                        "Sistem bakımda (yedek geri yükleniyor). Lütfen birazdan tekrar deneyin.",
+                        503,
+                    )
+                    resp.headers["Retry-After"] = "10"
+                    return resp, status
+                return None
+            if not maintenance.try_enter_request():
+                resp, status = err(
+                    "Sistem bakımda (yedek geri yükleniyor). Lütfen birazdan tekrar deneyin.",
+                    503,
+                )
+                resp.headers["Retry-After"] = "10"
+                return resp, status
             g._maintenance_tracked = True
         return None
 
@@ -73,6 +81,11 @@ def create_app() -> Flask:
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
         response.headers.setdefault("Content-Security-Policy", _CSP_POLICY)
+        if config.HTTPS_ENABLED or request.is_secure:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+        if request.path.startswith("/api/") and request.path != "/api/events":
+            response.headers.setdefault("Cache-Control", "no-store")
+            response.headers.setdefault("Pragma", "no-cache")
         return response
 
     routes.register_error_handlers(flask_app)

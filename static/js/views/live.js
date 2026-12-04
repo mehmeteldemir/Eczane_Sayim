@@ -1,25 +1,7 @@
 import { apiFetch, downloadFile, subscribeServerEvents } from "../api.js";
-import { confirmModal, esc, fmtDate, fmtDateTime, fmtNum, icons, openModal, openQuickProductModal, renderRegBadges, renderSkeleton, toast } from "../ui.js";
-
-const STATUS_BADGE = {
-  acik: { label: "Açık", cls: "badge-ok" },
-  kilitli: { label: "Kilitli", cls: "badge-warn" },
-  kapali: { label: "Kapalı", cls: "badge-neutral" },
-};
+import { STATUS_BADGE, confirmModal, esc, fmtDate, fmtDateTime, fmtNum, formatClock, icons, isModalOpen, openModal, openQuickProductModal, renderRegBadges, renderSkeleton, toast } from "../ui.js";
 
 const LIMIT = 50;
-
-function formatClock(serverTime) {
-  if (serverTime && serverTime.length >= 19) return serverTime.slice(11, 19);
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-function isModalOpen() {
-  const modal = document.getElementById("modal-root");
-  return Boolean(modal && !modal.classList.contains("hidden"));
-}
 
 export async function render(container, ctx) {
   if (ctx.user?.role === "sayimci") {
@@ -337,7 +319,7 @@ export async function render(container, ctx) {
             const stIcon = z.status === "tamamlandi" ? "✓" : z.status === "sayiliyor" ? "●" : "○";
             const isSel = areaFilter === z.name;
             const title = z.status === "tamamlandi" && z.completed_by_name
-              ? `Tamamlayan: ${z.completed_by_name} (${fmtDateTime(z.completed_at)})`
+              ? `Tamamlayan: ${esc(z.completed_by_name)} (${esc(fmtDateTime(z.completed_at))})`
               : "Tıklayarak bu rafı filtrele";
             return `
               <div style="display:inline-flex;align-items:center;gap:4px;">
@@ -702,12 +684,10 @@ export async function render(container, ctx) {
       pollTimer = null;
     }
     if (!disposed && autoRefresh) {
-      const fallbackMs = Math.max(intervalMs, 8000);
       pollTimer = setInterval(() => {
         if (!sseConnected) refresh({ silent: true });
       }, intervalMs);
       connectSse();
-      void fallbackMs;
     } else {
       closeSse();
     }
@@ -720,6 +700,7 @@ export async function render(container, ctx) {
       pharmacyFilter = selPharmacy.value;
       ctx.setActivePharmacyId(pharmacyFilter ? Number(pharmacyFilter) : null);
       const list = filteredSessions();
+      const prevSid = sid;
       if (!list.some((s) => s.id === sid)) {
         const firstOpen = list.find((s) => s.status === "acik");
         sid = (firstOpen || list[0]).id;
@@ -731,6 +712,7 @@ export async function render(container, ctx) {
         knownMaxId = null;
       }
       selSess.innerHTML = sessionOptionsHtml(list, sid);
+      if (sid !== prevSid) resetTimer();
       refresh({ silent: false });
     };
   }

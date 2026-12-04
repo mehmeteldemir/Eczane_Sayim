@@ -1,4 +1,5 @@
 """Stok dosyası önizleme, doğrulama, içe aktarma ve yönetim iş kuralları."""
+import logging
 import os
 import re
 import uuid
@@ -17,14 +18,19 @@ from services.errors import (
 )
 from services.spreadsheet import (
     ALLOWED_EXT,
+    MAX_UPLOAD_ROWS,
     cell_text,
     clean_barcode,
     cleanup_uploads,
     find_upload,
     fold,
+    guess_column_mapping,
+    guess_header_row as _shared_guess_header_row,
     read_table,
     write_error_report,
 )
+
+logger = logging.getLogger("sayim")
 
 FIELDS = {
     "barcode": ["barkod", "barkod no", "gtin", "ean", "urun kodu", "stok kodu", "kod"],
@@ -67,35 +73,12 @@ def parse_qty(v) -> int:
 
 def guess_header_row(df) -> int:
     """İlk 20 satır içinde başlık satırını tahmin eder."""
-    for i in range(min(20, len(df))):
-        vals = [cell_text(x) for x in df.iloc[i]]
-        texts = [v for v in vals if v and not re.fullmatch(r"[\d.,\-\s]+", v)]
-        if len(texts) >= 2:
-            return i + 1
-    return 1
+    return _shared_guess_header_row(df)
 
 
 def guess_mapping(headers) -> dict[str, int]:
     """Başlık metinlerinden sütun eşlemesini tahmin eder."""
-    folded = [fold(h) for h in headers]
-    mapping, used = {}, set()
-    for field, syns in FIELDS.items():
-        for i, h in enumerate(folded):
-            if i not in used and h in syns:
-                mapping[field] = i
-                used.add(i)
-                break
-    for field, syns in FIELDS.items():
-        if field in mapping:
-            continue
-        for i, h in enumerate(folded):
-            if i in used or not h:
-                continue
-            if any(len(s) >= 4 and s in h for s in syns):
-                mapping[field] = i
-                used.add(i)
-                break
-    return mapping
+    return guess_column_mapping(headers, FIELDS)
 
 
 def process_stock_rows(df, mapping: dict, header_row: int, warnings_out=None):
@@ -115,6 +98,9 @@ def process_stock_rows(df, mapping: dict, header_row: int, warnings_out=None):
     if c_bc is None or c_qty is None:
         raise ValueError("Barkod ve miktar sütunları zorunludur")
     c_name, c_grp, c_alt, c_kind = col("name"), col("group"), col("alt_barcode"), col("kind")
+
+    if len(df) - header_row > MAX_UPLOAD_ROWS:
+        raise ValueError(f"Dosyada çok fazla satır var (en fazla {MAX_UPLOAD_ROWS})")
 
     items, errors, dup = {}, [], 0
     for i in range(header_row, len(df)):
@@ -195,7 +181,7 @@ class StockService:
             raise ValidationError("Dosya seçilmedi")
         ext = os.path.splitext(file_storage.filename)[1].lower()
         if ext not in ALLOWED_EXT:
-            raise ValidationError("Yalnızca .xlsx, .xlsm veya .csv dosyaları yüklenebilir")
+            raise ValidationError("Yalnızca .xlsx veya .csv dosyaları yüklenebilir")
 
         cleanup_uploads()
         file_id = uuid.uuid4().hex
@@ -203,9 +189,13 @@ class StockService:
         file_storage.save(path)
         try:
             df = read_table(path)
-        except Exception as e:
+        except ValueError as e:
             self._remove_silent(path)
-            raise ValidationError(f"Dosya okunamadı: {e}")
+            raise ValidationError(str(e))
+        except Exception:
+            self._remove_silent(path)
+            logger.exception("Stok önizleme dosyası okunamadı")
+            raise ValidationError("Dosya okunamadı; geçerli bir .xlsx veya .csv dosyası yükleyin")
         if df.empty:
             self._remove_silent(path)
             raise ValidationError("Dosya boş")
@@ -245,8 +235,9 @@ class StockService:
             )
         except ValueError as e:
             raise ValidationError(str(e))
-        except Exception as e:
-            raise ValidationError(f"Dosya işlenemedi: {e}")
+        except Exception:
+            logger.exception("Stok dosyası işlenemedi (file_id=%s)", file_id)
+            raise ValidationError("Dosya işlenemedi; sütun eşleştirmesini ve dosya biçimini kontrol edin")
 
         summary = {
             "total_rows": max(len(df) - header_row, 0),

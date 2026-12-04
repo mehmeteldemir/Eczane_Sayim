@@ -9,7 +9,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import config
 import db
 import security
-from core_time import FMT, fmt_date_tr, now, now_str
+from core_time import FMT, now, now_str
 from repositories.audit_repository import AuditRepository
 from repositories.user_repository import UserRepository
 from services.errors import (
@@ -94,11 +94,21 @@ def _is_admin_ip_locked(username: str, ip: str) -> bool:
 def _record_admin_ip_failure(username: str, ip: str) -> bool:
     """Uzak IP'den gelen yönetici başarısız denemesini yalnızca o IP için kilitler (DoS koruması)."""
     key = (username, ip)
+    now_mono = time.monotonic()
     with _login_ip_lock:
+        expired_locks = [k for k, until in _admin_ip_locks.items() if until <= now_mono]
+        for k in expired_locks:
+            _admin_ip_locks.pop(k, None)
+        if len(_admin_ip_locks) >= _MAX_TRACKED_LOGIN_IPS and key not in _admin_ip_locks:
+            oldest_key = min(_admin_ip_locks, key=lambda k: _admin_ip_locks[k])
+            _admin_ip_locks.pop(oldest_key, None)
+        if len(_admin_ip_fail_counts) >= _MAX_TRACKED_LOGIN_IPS and key not in _admin_ip_fail_counts:
+            _admin_ip_fail_counts.pop(next(iter(_admin_ip_fail_counts)), None)
+
         fails = _admin_ip_fail_counts.get(key, 0) + 1
         if fails >= config.MAX_FAILED_LOGINS:
             _admin_ip_fail_counts.pop(key, None)
-            _admin_ip_locks[key] = time.monotonic() + config.LOCK_MINUTES * 60
+            _admin_ip_locks[key] = now_mono + config.LOCK_MINUTES * 60
             return True
         _admin_ip_fail_counts[key] = fails
         return False
@@ -155,8 +165,10 @@ class AuthService:
         self._repo_cls = repo_cls
         self._audit_cls = audit_cls
 
-    def _conn(self):
-        return self._conn_factory() if self._conn_factory is not None else db.get_conn()
+    def _conn(self, immediate: bool = False):
+        if self._conn_factory is not None:
+            return self._conn_factory()
+        return db.get_conn(immediate=immediate)
 
     def login(self, username_raw: str, password: str, client_ip: str) -> dict:
         """Kullanıcıyı doğrular, başarısız denemeleri ve hesap kilidini yönetir, token üretir."""
@@ -169,35 +181,33 @@ class AuthService:
 
         username = (username_raw or "").strip().lower()
         bad = "Kullanıcı adı veya şifre hatalı"
-        auth_error = None
-        result = None
-        with self._conn() as conn:
+        with self._conn() as ro_conn:
+            u = self._repo_cls(ro_conn).get_by_username(username)
+
+        if not u or not u["active"]:
+            check_password_hash(_DUMMY_PASSWORD_HASH, password)
+            _record_login_ip_failure(client_ip)
+            raise UnauthorizedError(bad)
+        if u["role"] == "admin" and client_ip not in _LOCALHOST_IPS and _is_admin_ip_locked(username, client_ip):
+            _record_login_ip_failure(client_ip)
+            raise LockedError("Çok fazla başarısız deneme nedeniyle giriş geçici olarak kilitlendi")
+        if u["locked_until"] and u["locked_until"] > now_str():
+            if not (u["role"] == "admin" and client_ip in _LOCALHOST_IPS):
+                _record_login_ip_failure(client_ip)
+                raise LockedError("Çok fazla başarısız deneme nedeniyle giriş geçici olarak kilitlendi")
+
+        pw_ok = check_password_hash(u["password_hash"], password)
+        with self._conn(immediate=True) as conn:
             repo = self._repo_cls(conn)
             audit = self._audit_cls(conn)
-            u = repo.get_by_username(username)
-            if not u or not u["active"]:
-                check_password_hash(_DUMMY_PASSWORD_HASH, password)
+            if not pw_ok:
                 _record_login_ip_failure(client_ip)
+                self._handle_failed_password(repo, audit, u, username, client_ip)
                 auth_error = UnauthorizedError(bad)
-            elif u["role"] == "admin" and client_ip not in _LOCALHOST_IPS and _is_admin_ip_locked(username, client_ip):
-                _record_login_ip_failure(client_ip)
-                auth_error = LockedError("Bu IP adresinden yönetici girişi geçici olarak kilitlendi")
-            elif u["locked_until"] and u["locked_until"] > now_str():
-                if u["role"] == "admin" and client_ip in _LOCALHOST_IPS:
-                    pass
-                else:
-                    _record_login_ip_failure(client_ip)
-                    auth_error = LockedError(
-                        f"Hesap geçici olarak kilitli ({fmt_date_tr(u['locked_until'])} saatine kadar)"
-                    )
-
-            if auth_error is None:
-                if not check_password_hash(u["password_hash"], password):
-                    _record_login_ip_failure(client_ip)
-                    self._handle_failed_password(repo, audit, u, username, client_ip)
-                    auth_error = UnauthorizedError(bad)
-                else:
-                    result = self._complete_login(repo, audit, u, username, client_ip)
+                result = None
+            else:
+                auth_error = None
+                result = self._complete_login(repo, audit, u, username, client_ip)
 
         if auth_error is not None:
             raise auth_error
@@ -209,10 +219,15 @@ class AuthService:
             if _record_admin_ip_failure(username, client_ip):
                 audit.record(user_row["id"], "hesap_kilitlendi", f"ip={client_ip} ({config.LOCK_MINUTES} dk)")
             return
+        locked_ts = (now() + timedelta(minutes=config.LOCK_MINUTES)).strftime(FMT)
+        if hasattr(repo, "record_login_failure_atomic"):
+            if repo.record_login_failure_atomic(user_row["id"], config.MAX_FAILED_LOGINS, locked_ts):
+                audit.record(user_row["id"], "hesap_kilitlendi", f"{config.LOCK_MINUTES} dk")
+            return
         fails = user_row["failed_logins"] + 1
         locked = None
         if fails >= config.MAX_FAILED_LOGINS:
-            locked = (now() + timedelta(minutes=config.LOCK_MINUTES)).strftime(FMT)
+            locked = locked_ts
             fails = 0
             audit.record(user_row["id"], "hesap_kilitlendi", f"{config.LOCK_MINUTES} dk")
         repo.update_login_failure(user_row["id"], fails, locked)

@@ -39,8 +39,15 @@ class DashboardService:
             active_pharmacies = repo.active_pharmacy_count()
             exp = repo.open_expiry_summary(today_iso, soon_iso)
 
+            open_rows = repo.list_open_sessions()
+            progress_pairs = [(r["id"], r["stock_import_id"]) for r in open_rows if r["stock_import_id"]]
+            progress_map = (
+                repo.batch_session_stock_progress(progress_pairs)
+                if hasattr(repo, "batch_session_stock_progress")
+                else {sid: repo.session_stock_progress(imp, sid) for sid, imp in progress_pairs}
+            )
             open_sessions = []
-            for r in repo.list_open_sessions():
+            for r in open_rows:
                 item = {
                     "id": r["id"],
                     "name": r["name"],
@@ -54,9 +61,8 @@ class DashboardService:
                     "active_users": r["active_users"],
                     "last_scan": r["last_scan"],
                 }
-                imp = r["stock_import_id"]
-                if imp:
-                    sp, cs = repo.session_stock_progress(imp, r["id"])
+                if r["stock_import_id"]:
+                    sp, cs = progress_map.get(r["id"], (0, 0))
                     item["stock_products"] = sp
                     item["counted_of_stock"] = cs
                     item["counted_pct"] = round(100.0 * cs / sp, 1) if sp else 0.0

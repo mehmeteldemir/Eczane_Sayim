@@ -4,10 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sayım — Eczane ve Medikal Stok Sayım Sistemi</title>
-  <script src="/static/js/theme-init.js?v=19"></script>
-  <link rel="stylesheet" href="/static/css/style.css?v=25">
+  <script src="/static/js/theme-init.js?v={{ asset_version }}"></script>
+  <link rel="stylesheet" href="/static/css/style.css?v={{ asset_version }}">
 </head>
 <body>
+  <a href="#view-root" class="skip-link">İçeriğe geç</a>
   <div id="top-progress" class="top-progress" aria-hidden="true"></div>
   <!-- Giriş Ekranı -->
   <section id="login-screen" class="auth-screen login-screen hidden">
@@ -250,14 +251,14 @@
     <div class="main-wrap">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="menu-toggle" class="icon-btn mobile-only" aria-label="Menüyü aç">
+          <button id="menu-toggle" class="icon-btn mobile-only" aria-label="Menüyü aç" aria-expanded="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M4 6h16M4 12h16M4 18h16"/>
             </svg>
           </button>
           <div class="topbar-heading">
             <span id="page-section" class="page-section">Genel Bakış</span>
-            <h2 id="page-title" class="page-title">Sayım</h2>
+            <h1 id="page-title" class="page-title">Sayım</h1>
           </div>
         </div>
 
@@ -281,6 +282,6 @@
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
   <div id="print-report-root" class="print-report-root" aria-hidden="true"></div>
 
-  <script type="module" src="/static/js/app.js?v=26"></script>
+  <script type="module" src="/static/js/app.js?v={{ asset_version }}"></script>
 </body>
 </html>

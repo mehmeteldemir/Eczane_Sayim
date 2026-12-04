@@ -2,6 +2,7 @@
 import hashlib
 import os
 import secrets
+import tempfile
 
 TOKEN_HASH_LENGTH = 64
 SECRET_KEY_BYTES = 32
@@ -49,8 +50,20 @@ def _read_secret_file(key_path: str) -> str:
 
 def _create_secret_file(key_path: str) -> str:
     new_key = secrets.token_hex(SECRET_KEY_BYTES)
-    temporary_path = key_path + ".tmp"
-    with open(temporary_path, "w", encoding="utf-8") as key_file:
-        key_file.write(new_key)
-    os.replace(temporary_path, key_path)
+    key_dir = os.path.dirname(os.path.abspath(key_path))
+    os.makedirs(key_dir, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix=".secret_", suffix=".tmp", dir=key_dir)
+    try:
+        if os.name == "posix":
+            os.chmod(temporary_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as key_file:
+            key_file.write(new_key)
+        os.replace(temporary_path, key_path)
+    except Exception:
+        if os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                pass
+        raise
     return new_key

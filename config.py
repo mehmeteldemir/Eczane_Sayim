@@ -8,7 +8,7 @@ _INI = os.path.join(BASE_DIR, "sayim_config.ini")
 CONFIG_FILE = _INI
 _LOCK = threading.Lock()
 
-_cfg = configparser.ConfigParser()
+_cfg = configparser.ConfigParser(interpolation=None)
 _cfg.read(_INI, encoding="utf-8")
 
 
@@ -35,6 +35,7 @@ HOST = _get("host", "0.0.0.0")
 PORT = _get("port", 5000, int)
 WAITRESS_THREADS = _get("waitress_threads", 48, int)
 SSE_MAX_SUBSCRIBERS = _get("sse_max_subscribers", 8, int)
+SSE_TOKEN_RECHECK_SEC = 30.0
 DB_PATH = _get("db_path", os.path.join(BASE_DIR, "sayim.db"))
 SECRET_KEY = _get("secret_key", "degistir-beni")
 HTTPS_ENABLED = _get("https_enabled", False, bool)
@@ -43,6 +44,9 @@ SSL_KEY_FILE = _get("ssl_key_file", os.path.join(BASE_DIR, "certs", "sayim_key.p
 
 # --- Güvenlik ---
 TOKEN_TTL_HOURS = _get("token_ttl_hours", 12, int)
+SESSION_COOKIE_NAME = "sayim_session"
+CSRF_COOKIE_NAME = "sayim_csrf"
+CSRF_HEADER_NAME = "X-CSRF-Token"
 MAX_FAILED_LOGINS = _get("max_failed_logins", 5, int)
 LOCK_MINUTES = _get("lock_minutes", 10, int)
 LOGIN_RATE_LIMIT_MAX = _get("login_rate_limit_max", 15, int)
@@ -85,7 +89,6 @@ ERROR_REPORT_LIMIT = _get("error_report_limit", 200, int)
 # Stok dosyasında aynı barkod birden fazla satırdaysa: topla | son | hata
 STOCK_DUP_POLICY = _get("stock_dup_policy", "topla")
 EMPTY_QTY_AS_ZERO = _get("empty_qty_as_zero", True, bool)
-ALLOW_NEGATIVE_STOCK = _get("allow_negative_stock", False, bool)
 
 # --- Sayım ekranı ---
 MAX_QTY_PER_SCAN = _get("max_qty_per_scan", 999, int)
@@ -121,6 +124,32 @@ EDITABLE_SETTINGS = {
     "anomaly_high_qty": ("ANOMALY_HIGH_QTY", "int", (2, 100000)),
     "export_detail_sheet": ("EXPORT_DETAIL_SHEET", "bool", None),
 }
+
+
+def validate_backup_sync_dir(raw_path: str | None) -> str:
+    """Harici yedek senkron klasör yolunu UNC/ağ paylaşımı ve uygulama içi dizinlere karşı doğrular."""
+    if raw_path is None:
+        return ""
+    val = str(raw_path).strip()
+    if not val:
+        return ""
+    if any(ch in val for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Yedek klasör yolu geçersiz karakter içeriyor")
+    if len(val) > 500:
+        raise ValueError("Yedek klasör yolu en fazla 500 karakter olabilir")
+    if val.startswith(("\\\\", "//", "\\")):
+        raise ValueError("Ağ paylaşımı (UNC) yolları yedek hedefi olarak kullanılamaz")
+    if not os.path.isabs(val):
+        raise ValueError("Yedek senkron klasörü mutlak (tam) bir yerel yol olmalıdır")
+    real_target = os.path.realpath(os.path.abspath(val))
+    real_base = os.path.realpath(os.path.abspath(BASE_DIR))
+    try:
+        if os.path.commonpath([real_base, real_target]) == real_base:
+            raise ValueError("Uygulama dizini içindeki klasörler harici yedek hedefi olarak kullanılamaz")
+    except ValueError as exc:
+        if "Uygulama dizini" in str(exc):
+            raise
+    return val
 
 
 def get_editable_settings() -> dict:
@@ -182,6 +211,8 @@ def _coerce_setting(key, raw):
             return ""
         if isinstance(raw, (bool, list, dict)):
             raise ValueError(f"'{key}' metin olmalıdır")
+        if key == "backup_sync_dir":
+            return validate_backup_sync_dir(raw)
         val = str(raw).strip()
         if any(ch in val for ch in ("\r", "\n", "\x00")):
             raise ValueError(f"'{key}' geçersiz karakter içeriyor")
@@ -204,7 +235,7 @@ def update_settings(updates: dict) -> dict:
         validated[key] = _coerce_setting(key, raw)
 
     with _LOCK:
-        cfg = configparser.ConfigParser()
+        cfg = configparser.ConfigParser(interpolation=None)
         if os.path.isfile(CONFIG_FILE):
             cfg.read(CONFIG_FILE, encoding="utf-8")
         if not cfg.has_section("sayim"):

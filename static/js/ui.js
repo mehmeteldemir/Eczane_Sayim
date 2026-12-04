@@ -13,6 +13,15 @@ export function esc(val) {
     .replace(/'/g, "&#39;");
 }
 
+export function csvCell(val) {
+  let s = String(val ?? "");
+  const trimmed = s.replace(/^[ \t\r\n]+/, "");
+  if (/^[=+\-@\t\r]/.test(s) || /^[=+\-@]/.test(trimmed)) {
+    s = "'" + s;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 export function fmtNum(val) {
   if (val === null || val === undefined || val === "") return "—";
   const n = Number(val);
@@ -171,7 +180,13 @@ export function toast(msg, type = "info", duration = 3500) {
   if (!root) return;
   const el = document.createElement("div");
   el.className = `toast ${type}`;
-  el.setAttribute("role", "status");
+  if (type === "error") {
+    el.setAttribute("role", "alert");
+    el.setAttribute("aria-live", "assertive");
+  } else {
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+  }
 
   const ico = document.createElement("span");
   ico.className = "toast-ico";
@@ -198,13 +213,40 @@ export function toast(msg, type = "info", duration = 3500) {
 
 let activeModalClose = null;
 let lastFocusedBeforeModal = null;
+let activeConfirmClose = null;
+let lastFocusedBeforeConfirm = null;
+
+function getFocusable(container) {
+  if (!container) return [];
+  return [...container.querySelectorAll(
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  )].filter((el) => el.offsetParent !== null || el === document.activeElement);
+}
+
+function trapModalTab(container, e) {
+  if (e.key !== "Tab") return;
+  const list = getFocusable(container);
+  if (!list.length) return;
+  const first = list[0];
+  const last = list[list.length - 1];
+  if (e.shiftKey) {
+    if (document.activeElement === first || !container.contains(document.activeElement)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (document.activeElement === last || !container.contains(document.activeElement)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
 
 export function closeModal() {
   const root = document.getElementById("modal-root");
   if (!root || root.classList.contains("hidden")) return;
   root.classList.add("hidden");
   root.innerHTML = "";
-  document.body.classList.remove("modal-open");
+  root.removeAttribute("aria-labelledby");
+  if (!activeConfirmClose) document.body.classList.remove("modal-open");
   const prevFocus = lastFocusedBeforeModal;
   lastFocusedBeforeModal = null;
   if (activeModalClose) {
@@ -222,13 +264,18 @@ export function openModal({ title, body, size = "md", actions = [], onMount = nu
   if (!root) return;
   if (root.classList.contains("hidden")) {
     lastFocusedBeforeModal = document.activeElement;
+  } else if (activeModalClose) {
+    const prevFn = activeModalClose;
+    activeModalClose = null;
+    try { prevFn(); } catch { /* ignore */ }
   }
   activeModalClose = onClose;
   document.body.classList.add("modal-open");
+  root.setAttribute("aria-labelledby", "modal-title");
   root.innerHTML = `
     <div class="modal-card ${size === "lg" ? "lg" : ""}">
       <div class="modal-head">
-        <h3>${esc(title)}</h3>
+        <h3 id="modal-title">${esc(title)}</h3>
         <button type="button" class="icon-btn" id="modal-close-x" aria-label="Kapat">✕</button>
       </div>
       <div class="modal-body" id="modal-body-slot">${body}</div>
@@ -252,48 +299,122 @@ export function openModal({ title, body, size = "md", actions = [], onMount = nu
     if (e.target === root) closeModal();
   };
   if (onMount) onMount(root, closeModal);
+  requestAnimationFrame(() => {
+    if (root.classList.contains("hidden") || activeConfirmClose) return;
+    if (!root.contains(document.activeElement)) {
+      const list = getFocusable(root);
+      const preferred = root.querySelector("#modal-body-slot input:not([disabled]), #modal-body-slot select:not([disabled]), #modal-body-slot textarea:not([disabled])");
+      const target = preferred || list[0];
+      if (target) {
+        try { target.focus(); } catch { /* ignore */ }
+      }
+    }
+  });
 }
 
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeModal();
-});
+if (typeof document !== "undefined") {
+  document.addEventListener("keydown", (e) => {
+    const confirmRoot = document.getElementById("confirm-modal-root");
+    if (confirmRoot && !confirmRoot.classList.contains("hidden")) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (activeConfirmClose) activeConfirmClose(false);
+        return;
+      }
+      trapModalTab(confirmRoot, e);
+      return;
+    }
+    const modalRoot = document.getElementById("modal-root");
+    if (modalRoot && !modalRoot.classList.contains("hidden")) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeModal();
+        return;
+      }
+      trapModalTab(modalRoot, e);
+    }
+  });
+}
 
 export function confirmModal(title, message, confirmLabel = "Onayla", danger = false) {
   return new Promise((resolve) => {
+    let root = document.getElementById("confirm-modal-root");
+    if (!root) {
+      root = document.createElement("div");
+      root.id = "confirm-modal-root";
+      root.className = "modal-root confirm-overlay hidden";
+      root.setAttribute("role", "alertdialog");
+      root.setAttribute("aria-modal", "true");
+      root.setAttribute("aria-labelledby", "confirm-modal-title");
+      document.body.appendChild(root);
+    }
+    if (activeConfirmClose) {
+      const prev = activeConfirmClose;
+      activeConfirmClose = null;
+      prev(false);
+    }
+    lastFocusedBeforeConfirm = document.activeElement;
+    document.body.classList.add("modal-open");
+
     let settled = false;
     const finish = (val) => {
       if (settled) return;
       settled = true;
-      closeModal();
+      activeConfirmClose = null;
+      root.classList.add("hidden");
+      root.innerHTML = "";
+      const mainModal = document.getElementById("modal-root");
+      if (!mainModal || mainModal.classList.contains("hidden")) {
+        document.body.classList.remove("modal-open");
+      }
+      const prevFocus = lastFocusedBeforeConfirm;
+      lastFocusedBeforeConfirm = null;
+      if (prevFocus && typeof prevFocus.focus === "function" && prevFocus.isConnected) {
+        try { prevFocus.focus(); } catch { /* ignore */ }
+      }
       resolve(val);
     };
-    openModal({
-      title,
-      body: `<p style="margin:0;">${esc(message)}</p>`,
-      actions: [
-        { label: "Vazgeç", className: "btn-ghost", onClick: () => finish(false) },
-        {
-          label: confirmLabel,
-          className: danger ? "btn-danger" : "btn-primary",
-          onClick: () => finish(true),
-        },
-      ],
-      onClose: () => {
-        if (!settled) {
-          settled = true;
-          resolve(false);
-        }
-      },
+    activeConfirmClose = finish;
+
+    root.innerHTML = `
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="confirm-modal-title">${esc(title)}</h3>
+          <button type="button" class="icon-btn" id="confirm-close-x" aria-label="Kapat">✕</button>
+        </div>
+        <div class="modal-body"><p style="margin:0;">${esc(message)}</p></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" id="confirm-cancel-btn">Vazgeç</button>
+          <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" id="confirm-ok-btn">${esc(confirmLabel)}</button>
+        </div>
+      </div>
+    `;
+    root.classList.remove("hidden");
+    root.querySelector("#confirm-close-x").onclick = () => finish(false);
+    root.querySelector("#confirm-cancel-btn").onclick = () => finish(false);
+    root.querySelector("#confirm-ok-btn").onclick = () => finish(true);
+    root.onclick = (e) => {
+      if (e.target === root) finish(false);
+    };
+    requestAnimationFrame(() => {
+      const cancelBtn = root.querySelector("#confirm-cancel-btn");
+      if (cancelBtn) cancelBtn.focus();
     });
   });
 }
 
 export function isMuted() {
-  return localStorage.getItem(MUTE_KEY) === "1";
+  try {
+    return localStorage.getItem(MUTE_KEY) === "1";
+  } catch {
+    return false;
+  }
 }
 
 export function setMuted(muted) {
-  localStorage.setItem(MUTE_KEY, muted ? "1" : "0");
+  try {
+    localStorage.setItem(MUTE_KEY, muted ? "1" : "0");
+  } catch { /* depolama engelli */ }
 }
 
 export function getTheme() {
@@ -442,6 +563,58 @@ export function playSound(kind) {
   } catch { /* audio engelli olabilir */ }
 }
 
+export const STATUS_BADGE = {
+  acik: { label: "Açık", cls: "badge-ok" },
+  kilitli: { label: "Kilitli", cls: "badge-warn" },
+  kapali: { label: "Kapalı", cls: "badge-neutral" },
+};
+
+export function makeUuid(prefix = "id") {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+export function isModalOpen() {
+  if (typeof document === "undefined") return false;
+  const modal = document.getElementById("modal-root");
+  return Boolean(modal && !modal.classList.contains("hidden"));
+}
+
+export function formatClock(serverTime) {
+  if (serverTime && serverTime.length >= 19) return serverTime.slice(11, 19);
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export async function copyText(text) {
+  if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
+}
+
+export function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export const offlineQueue = {
   _key(sid) {
     return `${QUEUE_PREFIX}${sid}`;
@@ -458,21 +631,26 @@ export const offlineQueue = {
   add(sid, item) {
     const items = this.list(sid);
     items.push(item);
-    localStorage.setItem(this._key(sid), JSON.stringify(items));
-    return items.length;
+    try {
+      localStorage.setItem(this._key(sid), JSON.stringify(items));
+      return items.length;
+    } catch {
+      return null;
+    }
   },
   removeMany(sid, uuids) {
     const drop = new Set(uuids);
     const left = this.list(sid).filter((x) => !drop.has(x.client_uuid));
-    if (left.length) localStorage.setItem(this._key(sid), JSON.stringify(left));
-    else localStorage.removeItem(this._key(sid));
+    try {
+      if (left.length) localStorage.setItem(this._key(sid), JSON.stringify(left));
+      else localStorage.removeItem(this._key(sid));
+    } catch { /* depolama engelli */ }
     return left.length;
   },
   count(sid) {
     return this.list(sid).length;
   },
   uuid() {
-    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
-    return "q-" + Date.now() + "-" + Math.random().toString(16).slice(2, 10);
+    return makeUuid("q");
   },
 };

@@ -982,7 +982,7 @@ input:focus, select:focus, textarea:focus {
   outline-offset: 2px;
 }
 input:focus-visible, select:focus-visible, textarea:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
 }
 .input-lg { min-height: 48px; font-size: 16px; }
 .form-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
@@ -1071,10 +1071,11 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   border: 1px solid transparent;
   white-space: nowrap;
 }
-.badge-ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+.badge-ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
 .badge-warn { background: var(--warn-bg); color: var(--warn-badge-text); border-color: var(--warn-border); }
-.badge-error { background: var(--error-bg); color: var(--error); border-color: var(--error-border); }
-.badge-orange { background: var(--orange-bg); color: var(--orange); border-color: var(--orange-border); }
+.badge-error { background: var(--error-bg); color: var(--error-text); border-color: var(--error-border); }
+.badge-orange { background: var(--orange-bg); color: #c2410c; border-color: var(--orange-border); }
+[data-theme="dark"] .badge-orange { color: var(--orange); }
 .badge-purple { background: var(--purple-bg); color: var(--purple); border-color: var(--purple-border); }
 .badge-neutral { background: var(--surface-alt); color: var(--text-muted); border-color: var(--border); }
 .badge-primary { background: var(--primary-soft); color: var(--primary); border-color: var(--primary-border); }
@@ -2053,7 +2054,7 @@ tr.row-deleted td {
   font-weight: 600;
   padding: 6px 12px;
   border-radius: 8px;
-  background: var(--bg-soft, rgba(148, 163, 184, 0.12));
+  background: var(--surface-alt);
   word-break: break-all;
 }
 .mobile-qr-ips {
@@ -2068,17 +2069,17 @@ tr.row-deleted td {
   padding-left: 20px;
   font-size: 13px;
   line-height: 1.55;
-  color: var(--muted, #64748b);
+  color: var(--text-soft);
   width: 100%;
 }
 
 /* Kamera ile Karekod / Barkod Okuyucu */
 .camera-panel {
   margin-bottom: 14px;
-  border: 1px solid var(--border, #e2e8f0);
+  border: 1px solid var(--border);
   border-radius: 12px;
   overflow: hidden;
-  background: var(--bg-soft, #0f172a);
+  background: var(--surface-alt);
 }
 .camera-viewport {
   position: relative;
@@ -2117,5 +2118,61 @@ tr.row-deleted td {
   gap: 10px;
   flex-wrap: wrap;
   padding: 10px 12px;
-  background: var(--card, #ffffff);
+  background: var(--surface);
+}
+
+.skip-link {
+  position: fixed;
+  top: -60px;
+  left: 12px;
+  z-index: 2000;
+  background: var(--primary-solid);
+  color: #ffffff;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  font-size: 13.5px;
+  text-decoration: none;
+  box-shadow: var(--shadow-lg);
+  transition: top 0.15s ease;
+}
+.skip-link:focus {
+  top: 12px;
+}
+
+.link-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: var(--primary);
+  text-decoration: underline;
+  cursor: pointer;
+  text-align: left;
+}
+.link-btn:hover {
+  color: var(--primary-hover);
+}
+
+.man-pick-btn {
+  display: block;
+  width: 100%;
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.man-pick-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.modal-root.confirm-overlay {
+  z-index: 1100;
 }

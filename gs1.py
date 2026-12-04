@@ -11,11 +11,17 @@ import config
 
 GS = "\x1d"
 
-FIXED = {"00": 18, "01": 14, "02": 14, "11": 6, "12": 6, "13": 6,
-         "15": 6, "16": 6, "17": 6, "20": 2}
-VARIABLE = {"10": 20, "21": 20, "22": 20, "30": 8, "37": 8, "240": 30,
-            "241": 30, "242": 6, "250": 30, "251": 30, "253": 30,
-            "254": 20, "400": 30}
+FIXED = {
+    "00": 18, "01": 14, "02": 14, "11": 6, "12": 6, "13": 6,
+    "15": 6, "16": 6, "17": 6, "20": 2, "7003": 10,
+    **{f"310{d}": 6 for d in range(10)},
+}
+VARIABLE = {
+    "10": 20, "21": 20, "22": 20, "30": 8, "37": 8, "240": 30,
+    "241": 30, "242": 6, "250": 30, "251": 30, "253": 30,
+    "254": 20, "400": 30, "710": 20, "711": 20, "712": 20,
+    "713": 20, "714": 20, "715": 20, "8008": 12,
+}
 DATE_AIS = {"11", "12", "13", "15", "16", "17"}
 PHARMA_FIXED = {"01": 14, "17": 6}
 PHARMA_VARIABLE = {"21": 20, "10": 20}
@@ -48,7 +54,7 @@ def valid_gtin(code: str) -> bool:
 
 
 def _read_ai(s, i):
-    for n in (2, 3):
+    for n in (2, 3, 4):
         ai = s[i:i + n]
         if ai in FIXED or ai in VARIABLE:
             return ai
@@ -170,7 +176,7 @@ def _score_pharma(elems: dict, order: tuple, hints: list) -> tuple:
     return (hint_match, order_tier, plausible_exp, reasonable_lens, sn_len, -lot_len)
 
 
-def _parse_pharma_nogs(s: str, hints: list) -> dict | None:
+def _parse_pharma_nogs(s: str, hints: list) -> tuple[dict, tuple] | None:
     """GS içermeyen 01... ilaç karekodunda en iyi çekirdek GS1 eşleşmesini seçer."""
     if not s.startswith("01") or len(s) < 16:
         return None
@@ -178,14 +184,14 @@ def _parse_pharma_nogs(s: str, hints: list) -> dict | None:
     if not (gtin.isascii() and gtin.isdigit()):
         return None
     if len(s) == 16:
-        return {"01": gtin}
+        return {"01": gtin}, ()
 
     out: list[tuple[dict, tuple]] = []
     _collect_pharma(s, 16, {"01": gtin}, (), out, [2000])
     if not out:
         return None
-    best_elems, _ = max(out, key=lambda item: _score_pharma(item[0], item[1], hints))
-    return best_elems
+    best_elems, best_order = max(out, key=lambda item: _score_pharma(item[0], item[1], hints))
+    return best_elems, best_order
 
 
 def _parse(s, i, hints, budget=None):
@@ -248,20 +254,24 @@ def _parse(s, i, hints, budget=None):
     return None
 
 
-def _normalize(raw: str) -> str:
+def normalize_raw(raw: str) -> str:
+    """Ham tarama dizesini sembol kimliği, GS takma adları ve parantezli HRI'dan arındırır."""
     s = raw.strip()
     s = re.sub(r"^\][A-Za-z][0-9A-Za-z]", "", s)          # sembol kimliği (]d2 vb.)
     for alias in config.GS_ALIASES:
         s = s.replace(alias, GS)
     s = s.lstrip(GS)
     if s.startswith("("):                                  # (01)...(21)... biçimi
-        pairs = re.findall(r"\((\d{2,4})\)([^(]*)", s)
+        pairs = re.findall(r"\((\d{2,4})\)(.*?)(?=\(\d{2,4}\)|$)", s)
         s = "".join(
             ai + val.strip() + (GS if ai in VARIABLE else "")
             for ai, val in pairs
         )
         s = s.lstrip(GS)
     return s
+
+
+_normalize = normalize_raw
 
 
 def _expiry_iso(yymmdd: str) -> str | None:
@@ -283,14 +293,18 @@ def parse_scan(raw: str) -> ScanResult:
         return res
 
     # 1) GS1 DataMatrix
-    if s.startswith("01") and len(s) >= 16:
+    if (s.startswith("01") and len(s) >= 16) or (GS in s and len(s) >= 16):
+        guessed_boundary = False
         if GS in s:
             elems = _parse_delimited(s)
         else:
-            elems = (
-                _parse_pharma_nogs(s, config.SERIAL_LEN_HINTS)
-                or _parse(s, 0, config.SERIAL_LEN_HINTS)
-            )
+            pharma_res = _parse_pharma_nogs(s, config.SERIAL_LEN_HINTS)
+            if pharma_res is not None:
+                elems, order = pharma_res
+                guessed_boundary = any(ai in VARIABLE for ai in order[:-1])
+            else:
+                elems = _parse(s, 0, config.SERIAL_LEN_HINTS)
+                guessed_boundary = bool(elems and len(elems) > 2 and ("21" in elems or "10" in elems))
         if elems and "01" in elems:
             gtin = elems["01"]
             if config.ENFORCE_CHECK_DIGIT and not valid_gtin(gtin):
@@ -301,7 +315,9 @@ def parse_scan(raw: str) -> ScanResult:
             if "17" in elems:
                 res.expiry = _expiry_iso(elems["17"])
             res.kind = "ilac" if res.serial else "urun"
-            if "21" in elems and GS not in s:
+            if not valid_gtin(gtin):
+                res.warnings.append("GTIN kontrol hanesi tutmuyor")
+            if guessed_boundary:
                 res.warnings.append("Ayırıcı (GS) yok; seri/LOT sınırı tahmin edildi")
             return res
 

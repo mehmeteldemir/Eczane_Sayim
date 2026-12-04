@@ -13,15 +13,29 @@ export async function render(container, ctx) {
   let pharmacies = [];
   let q = "";
   let onlyActive = false;
+  let disposed = false;
+  let fetchSeq = 0;
+  let searchTimer = null;
+  let shellReady = false;
 
   async function loadAll() {
+    const seq = ++fetchSeq;
     const qs = new URLSearchParams();
     if (q.trim()) qs.set("q", q.trim());
     if (onlyActive) qs.set("active", "1");
     const qstr = qs.toString();
     const res = await apiFetch(`/api/pharmacies${qstr ? `?${qstr}` : ""}`);
+    if (disposed || seq !== fetchSeq) return;
     pharmacies = res.pharmacies || [];
     draw();
+  }
+
+  async function safeLoadAll() {
+    try {
+      await loadAll();
+    } catch (e) {
+      if (!disposed) toast(e.message, "error");
+    }
   }
 
   function openPharmacyModal(existing = null) {
@@ -122,90 +136,60 @@ export async function render(container, ctx) {
     });
   }
 
-  function draw() {
-    container.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h3 class="card-title">Kayıtlı Eczaneler (${pharmacies.length})</h3>
-            <div class="soft" style="font-size:12.5px;">Sayım başlatmadan önce eczaneleri kaydedin; rapor ve tutanaklara otomatik yansır.</div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <input id="ph-search" type="search" value="${esc(q)}" placeholder="Eczane, semt, eczacı, tel, GLN ara..." style="width:240px;">
-            <label class="check-row" for="ph-only-active">
-              <input id="ph-only-active" type="checkbox" ${onlyActive ? "checked" : ""}>
-              <span>Sadece aktifler</span>
-            </label>
-            <button id="ph-refresh-btn" type="button" class="btn btn-outline">${icons.refresh} Yenile</button>
-            <button id="ph-new-btn" type="button" class="btn btn-primary">${icons.plus} Yeni Eczane</button>
-          </div>
-        </div>
-
-        ${pharmacies.length ? `
-          <div class="table-wrap">
-            <table>
-              <thead>
+  function renderTableHtml() {
+    if (!pharmacies.length) {
+      return `<div class="empty-state">Kayıtlı eczane bulunamadı. Yeni bir eczane ekleyerek başlayın.</div>`;
+    }
+    return `
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Eczane / Semt</th>
+              <th>Eczacı Adı Soyadı</th>
+              <th>Telefon / GLN</th>
+              <th class="td-right">Oturum / Stok</th>
+              <th>Durum</th>
+              <th class="td-right">İşlemler</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${pharmacies.map((p) => {
+              const canDelete = ctx.user.role === "admin" && p.sessions_count === 0 && p.imports_count === 0;
+              return `
                 <tr>
-                  <th>Eczane / Semt</th>
-                  <th>Eczacı Adı Soyadı</th>
-                  <th>Telefon / GLN</th>
-                  <th class="td-right">Oturum / Stok</th>
-                  <th>Durum</th>
-                  <th class="td-right">İşlemler</th>
+                  <td>
+                    <div><strong>${esc(p.name)}</strong></div>
+                    <div class="soft" style="font-size:12.5px;">${esc(p.district)}${p.address ? ` · ${esc(p.address)}` : ""}</div>
+                    ${p.note ? `<div class="soft" style="font-size:11.5px;">${esc(p.note)}</div>` : ""}
+                  </td>
+                  <td><strong>${esc(p.pharmacist_name)}</strong></td>
+                  <td>
+                    <div class="num">${esc(p.phone)}</div>
+                    ${p.gln ? `<div class="mono soft" style="font-size:12px;">GLN: ${esc(p.gln)}</div>` : ""}
+                  </td>
+                  <td class="td-right num">
+                    <strong>${fmtNum(p.sessions_count)}</strong> oturum
+                    ${p.open_sessions_count ? `<span class="badge badge-ok" style="margin-left:4px;">${p.open_sessions_count} açık</span>` : ""}
+                    <div class="soft" style="font-size:12px;">${fmtNum(p.imports_count)} stok</div>
+                  </td>
+                  <td>${p.active ? `<span class="badge badge-ok">Aktif</span>` : `<span class="badge badge-neutral">Pasif</span>`}</td>
+                  <td class="td-actions">
+                    <button type="button" class="btn btn-sm btn-primary ph-sessions" data-id="${p.id}">Oturumlar</button>
+                    <button type="button" class="btn btn-sm btn-outline ph-edit" data-id="${p.id}">Düzenle</button>
+                    <button type="button" class="btn btn-sm btn-outline ph-toggle" data-id="${p.id}">${p.active ? "Pasife Al" : "Aktifleştir"}</button>
+                    ${canDelete ? `<button type="button" class="btn btn-sm btn-ghost ph-del" data-id="${p.id}">Sil</button>` : ""}
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                ${pharmacies.map((p) => {
-                  const canDelete = ctx.user.role === "admin" && p.sessions_count === 0 && p.imports_count === 0;
-                  return `
-                    <tr>
-                      <td>
-                        <div><strong>${esc(p.name)}</strong></div>
-                        <div class="soft" style="font-size:12.5px;">${esc(p.district)}${p.address ? ` · ${esc(p.address)}` : ""}</div>
-                        ${p.note ? `<div class="soft" style="font-size:11.5px;">${esc(p.note)}</div>` : ""}
-                      </td>
-                      <td><strong>${esc(p.pharmacist_name)}</strong></td>
-                      <td>
-                        <div class="num">${esc(p.phone)}</div>
-                        ${p.gln ? `<div class="mono soft" style="font-size:12px;">GLN: ${esc(p.gln)}</div>` : ""}
-                      </td>
-                      <td class="td-right num">
-                        <strong>${fmtNum(p.sessions_count)}</strong> oturum
-                        ${p.open_sessions_count ? `<span class="badge badge-ok" style="margin-left:4px;">${p.open_sessions_count} açık</span>` : ""}
-                        <div class="soft" style="font-size:12px;">${fmtNum(p.imports_count)} stok</div>
-                      </td>
-                      <td>${p.active ? `<span class="badge badge-ok">Aktif</span>` : `<span class="badge badge-neutral">Pasif</span>`}</td>
-                      <td class="td-actions">
-                        <button type="button" class="btn btn-sm btn-primary ph-sessions" data-id="${p.id}">Oturumlar</button>
-                        <button type="button" class="btn btn-sm btn-outline ph-edit" data-id="${p.id}">Düzenle</button>
-                        <button type="button" class="btn btn-sm btn-outline ph-toggle" data-id="${p.id}">${p.active ? "Pasife Al" : "Aktifleştir"}</button>
-                        ${canDelete ? `<button type="button" class="btn btn-sm btn-ghost ph-del" data-id="${p.id}">Sil</button>` : ""}
-                      </td>
-                    </tr>
-                  `;
-                }).join("")}
-              </tbody>
-            </table>
-          </div>
-        ` : `<div class="empty-state">Kayıtlı eczane bulunamadı. Yeni bir eczane ekleyerek başlayın.</div>`}
+              `;
+            }).join("")}
+          </tbody>
+        </table>
       </div>
     `;
+  }
 
-    container.querySelector("#ph-new-btn").onclick = () => openPharmacyModal(null);
-    container.querySelector("#ph-refresh-btn").onclick = loadAll;
-
-    const searchInp = container.querySelector("#ph-search");
-    let searchTimer = null;
-    searchInp.oninput = () => {
-      q = searchInp.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(loadAll, 240);
-    };
-    container.querySelector("#ph-only-active").onchange = (e) => {
-      onlyActive = e.target.checked;
-      loadAll();
-    };
-
+  function bindRowActions() {
     container.querySelectorAll(".ph-sessions").forEach((b) => {
       b.onclick = () => {
         ctx.setActivePharmacyId(Number(b.dataset.id));
@@ -226,10 +210,11 @@ export async function render(container, ctx) {
             method: "PATCH",
             body: { active: !ph.active },
           });
+          if (disposed) return;
           toast(ph.active ? "Eczane pasife alındı" : "Eczane aktifleştirildi", "ok");
-          await loadAll();
+          await safeLoadAll();
         } catch (e) {
-          toast(e.message, "error");
+          if (!disposed) toast(e.message, "error");
         }
       };
     });
@@ -244,21 +229,72 @@ export async function render(container, ctx) {
           "Sil",
           true
         );
-        if (!okDel) return;
+        if (!okDel || disposed) return;
         try {
           await apiFetch(`/api/pharmacies/${ph.id}`, { method: "DELETE" });
+          if (disposed) return;
           toast("Eczane silindi", "ok");
-          await loadAll();
+          await safeLoadAll();
         } catch (e) {
-          toast(e.message, "error");
+          if (!disposed) toast(e.message, "error");
         }
       };
     });
   }
 
+  function draw() {
+    if (!shellReady) {
+      container.innerHTML = `
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Kayıtlı Eczaneler (<span id="ph-count">0</span>)</h3>
+              <div class="soft" style="font-size:12.5px;">Sayım başlatmadan önce eczaneleri kaydedin; rapor ve tutanaklara otomatik yansır.</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <input id="ph-search" type="search" aria-label="Eczane ara" value="${esc(q)}" placeholder="Eczane, semt, eczacı, tel, GLN ara..." style="width:240px;">
+              <label class="check-row" for="ph-only-active">
+                <input id="ph-only-active" type="checkbox" ${onlyActive ? "checked" : ""}>
+                <span>Sadece aktifler</span>
+              </label>
+              <button id="ph-refresh-btn" type="button" class="btn btn-outline">${icons.refresh} Yenile</button>
+              <button id="ph-new-btn" type="button" class="btn btn-primary">${icons.plus} Yeni Eczane</button>
+            </div>
+          </div>
+          <div id="ph-table-wrap"></div>
+        </div>
+      `;
+      shellReady = true;
+      container.querySelector("#ph-new-btn").onclick = () => openPharmacyModal(null);
+      container.querySelector("#ph-refresh-btn").onclick = safeLoadAll;
+
+      const searchInp = container.querySelector("#ph-search");
+      searchInp.oninput = () => {
+        q = searchInp.value;
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(safeLoadAll, 240);
+      };
+      container.querySelector("#ph-only-active").onchange = (e) => {
+        onlyActive = e.target.checked;
+        safeLoadAll();
+      };
+    }
+
+    const countEl = container.querySelector("#ph-count");
+    if (countEl) countEl.textContent = String(pharmacies.length);
+    const wrapEl = container.querySelector("#ph-table-wrap");
+    if (wrapEl) wrapEl.innerHTML = renderTableHtml();
+    bindRowActions();
+  }
+
   try {
     await loadAll();
   } catch (e) {
-    container.innerHTML = `<div class="alert alert-error">${esc(e.message)}</div>`;
+    if (!disposed) container.innerHTML = `<div class="alert alert-error">${esc(e.message)}</div>`;
   }
+
+  return () => {
+    disposed = true;
+    clearTimeout(searchTimer);
+  };
 }

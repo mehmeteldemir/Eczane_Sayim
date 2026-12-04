@@ -706,11 +706,11 @@ export async function render(container, ctx) {
 
         <div class="form-row" style="margin-bottom:14px;">
           <div class="field" style="flex:2;">
-            <input id="prod-q" type="search" value="${esc(q)}" placeholder="Barkod, ürün adı, firma, grup veya alt barkod ara...">
+            <input id="prod-q" type="search" aria-label="Ürün kataloğunda ara" value="${esc(q)}" placeholder="Barkod, ürün adı, firma, grup veya alt barkod ara...">
           </div>
           <button id="prod-search-btn" type="button" class="btn btn-outline">Ara</button>
           <div class="field" style="flex:0 0 135px;">
-            <select id="prod-kind-filter">
+            <select id="prod-kind-filter" aria-label="Ürün türü filtresi">
               <option value="" ${kind === "" ? "selected" : ""}>Tüm Türler</option>
               <option value="ilac" ${kind === "ilac" ? "selected" : ""}>İlaç</option>
               <option value="urun" ${kind === "urun" ? "selected" : ""}>Ürün</option>

@@ -1,10 +1,14 @@
 """Katalogda bulunmayan barkodları internet kaynaklarında arayıp kataloğa kaydeden servis."""
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -12,6 +16,7 @@ import config
 import db
 import events
 import gs1
+import maintenance
 from repositories.audit_repository import AuditRepository
 from repositories.product_repository import ProductRepository
 
@@ -20,10 +25,13 @@ logger = logging.getLogger("sayim")
 USER_AGENT = "SayimStokSistemi/1.0 (Eczane ve Medikal Katalog)"
 DEFAULT_TIMEOUT_SEC = 4.0
 MISS_CACHE_TTL_SEC = 600.0
+_MAX_IN_FLIGHT = 64
+_MAX_MISS_CACHE = 4096
+_MAX_RESPONSE_BYTES = 1_048_576
+_LOOKUP_WORKERS = 4
 
-_LOOKUP_LOCK = threading.Lock()
-_IN_FLIGHT: set[str] = set()
-_RECENT_MISSES: dict[str, float] = {}
+_ORIG_REQUESTS_GET = requests.get
+_HTTP_SESSION = requests.Session()
 
 _LD_JSON_RE = re.compile(
     r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
@@ -34,11 +42,224 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
 
 
+class BarcodeLookupService:
+    """Katalogda olmayan barkodların senkron ve arka plan internet aramalarını yönetir."""
+
+    def __init__(
+        self,
+        *,
+        max_workers: int = _LOOKUP_WORKERS,
+        max_in_flight: int = _MAX_IN_FLIGHT,
+        max_miss_cache: int = _MAX_MISS_CACHE,
+        miss_ttl_sec: float = MISS_CACHE_TTL_SEC,
+        default_timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    ):
+        self.lock = threading.Lock()
+        self.in_flight: set[str] = set()
+        self.recent_misses: OrderedDict[str, float] = OrderedDict()
+        self._max_in_flight = max_in_flight
+        self._max_miss_cache = max_miss_cache
+        self._miss_ttl_sec = miss_ttl_sec
+        self._default_timeout_sec = default_timeout_sec
+        self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="sayim-lookup")
+
+    def reset_cache(self) -> None:
+        """Arka plan arama ve meşgul önbelleğini temizler."""
+        with self.lock:
+            self.in_flight.clear()
+            self.recent_misses.clear()
+
+    def search_online(
+        self,
+        barcode: str,
+        *,
+        kind_hint: str | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """Verilen barkodu internet kaynaklarında sırayla arar ve ilk geçerli eşleşmeyi döner."""
+        eff_timeout = self._default_timeout_sec if timeout is None else timeout
+        catalog_key, ean = _normalize_barcode_for_lookup(barcode)
+        if not ean:
+            return {
+                "found": False,
+                "key": catalog_key,
+                "ean": "",
+                "source": None,
+                "data": None,
+                "tried_sources": [],
+            }
+
+        tried: list[str] = []
+        for source_name, fn in _ordered_sources(ean, kind_hint):
+            tried.append(source_name)
+            try:
+                hit = fn(ean, eff_timeout)
+            except Exception as exc:
+                logger.debug("İnternet barkod araması (%s, %s) başarısız: %s", source_name, ean, exc)
+                continue
+            if hit and hit.get("name"):
+                return {
+                    "found": True,
+                    "key": catalog_key,
+                    "ean": ean,
+                    "source": source_name,
+                    "data": hit,
+                    "tried_sources": tried,
+                }
+
+        return {
+            "found": False,
+            "key": catalog_key,
+            "ean": ean,
+            "source": None,
+            "data": None,
+            "tried_sources": tried,
+        }
+
+    def lookup_and_register(
+        self,
+        barcode: str,
+        *,
+        kind_hint: str | None = None,
+        user_id: int | None = None,
+        save_to_catalog: bool = True,
+        overwrite_existing: bool = False,
+        timeout: float | None = None,
+    ) -> dict:
+        """Barkodu internette arar; bulunursa kataloğa kaydedip sonucu döner."""
+        eff_timeout = self._default_timeout_sec if timeout is None else timeout
+        search = self.search_online(barcode, kind_hint=kind_hint, timeout=eff_timeout)
+        if not search["found"]:
+            return {
+                "found": False,
+                "saved": False,
+                "key": search["key"],
+                "ean": search["ean"],
+                "source": None,
+                "product": None,
+                "tried_sources": search["tried_sources"],
+            }
+
+        hit = search["data"]
+        if not save_to_catalog:
+            return {
+                "found": True,
+                "saved": False,
+                "key": search["key"],
+                "ean": search["ean"],
+                "source": search["source"],
+                "product": {
+                    "key": search["key"],
+                    "name": hit["name"],
+                    "kind": "ilac" if (kind_hint == "ilac" or hit.get("kind") == "ilac") else "urun",
+                    "company": hit.get("company") or "",
+                    "grp": hit.get("grp") or "",
+                    "reg_type": hit.get("reg_type") or "normal",
+                    "cold_chain": bool(hit.get("cold_chain")),
+                },
+                "tried_sources": search["tried_sources"],
+            }
+
+        saved, product = _save_lookup_result(
+            search["key"],
+            hit,
+            search["source"],
+            kind_hint=kind_hint,
+            user_id=user_id,
+            overwrite_existing=overwrite_existing,
+        )
+        return {
+            "found": True,
+            "saved": saved,
+            "key": search["key"],
+            "ean": search["ean"],
+            "source": search["source"],
+            "product": product,
+            "tried_sources": search["tried_sources"],
+        }
+
+    def _record_miss_locked(self, catalog_key: str, now_mono: float) -> None:
+        cutoff = now_mono - self._miss_ttl_sec
+        expired = [k for k, ts in self.recent_misses.items() if ts <= cutoff]
+        for k in expired:
+            self.recent_misses.pop(k, None)
+        self.recent_misses.pop(catalog_key, None)
+        self.recent_misses[catalog_key] = now_mono
+        while len(self.recent_misses) > self._max_miss_cache:
+            self.recent_misses.popitem(last=False)
+
+    def trigger_async(
+        self,
+        key: str,
+        *,
+        kind_hint: str | None = None,
+        user_id: int | None = None,
+    ) -> bool:
+        """Okutma hızını etkilemeden arka planda sınırlı iş havuzuyla tekil internet barkod araması başlatır."""
+        if not getattr(config, "AUTO_INTERNET_LOOKUP", False):
+            return False
+        catalog_key, ean = _normalize_barcode_for_lookup(key)
+        if not ean:
+            return False
+
+        now_mono = time.monotonic()
+        with self.lock:
+            last_miss = self.recent_misses.get(catalog_key)
+            if last_miss is not None and (now_mono - last_miss) < self._miss_ttl_sec:
+                return False
+            if catalog_key in self.in_flight or len(self.in_flight) >= self._max_in_flight:
+                return False
+            self.in_flight.add(catalog_key)
+
+        def _worker():
+            if not maintenance.try_enter_request():
+                with self.lock:
+                    self.in_flight.discard(catalog_key)
+                return
+            try:
+                result = self.lookup_and_register(
+                    catalog_key,
+                    kind_hint=kind_hint,
+                    user_id=user_id,
+                    save_to_catalog=True,
+                    overwrite_existing=False,
+                )
+                if not result["found"]:
+                    with self.lock:
+                        self._record_miss_locked(catalog_key, time.monotonic())
+                else:
+                    logger.info(
+                        "İnternetten ürün bulundu ve kataloğa eklendi: %s -> %s (%s)",
+                        catalog_key,
+                        result["product"]["name"],
+                        result["source"],
+                    )
+            except Exception:
+                logger.debug("Arka plan barkod araması başarısız: %s", catalog_key, exc_info=True)
+            finally:
+                maintenance.exit_request()
+                with self.lock:
+                    self.in_flight.discard(catalog_key)
+
+        try:
+            self.executor.submit(_worker)
+        except RuntimeError:
+            with self.lock:
+                self.in_flight.discard(catalog_key)
+            return False
+        return True
+
+
+_DEFAULT_SERVICE = BarcodeLookupService()
+_LOOKUP_LOCK = _DEFAULT_SERVICE.lock
+_IN_FLIGHT = _DEFAULT_SERVICE.in_flight
+_RECENT_MISSES = _DEFAULT_SERVICE.recent_misses
+_LOOKUP_EXECUTOR = _DEFAULT_SERVICE.executor
+
+
 def reset_lookup_cache() -> None:
     """Arka plan arama önbelleğini temizler (testler için)."""
-    with _LOOKUP_LOCK:
-        _IN_FLIGHT.clear()
-        _RECENT_MISSES.clear()
+    _DEFAULT_SERVICE.reset_cache()
 
 
 def _clean_text(value: str | None, max_len: int = 200) -> str:
@@ -137,27 +358,107 @@ def _extract_ilacprospektusu_fields(body: str) -> dict | None:
     }
 
 
+def _do_get(url: str, **kwargs):
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _HTTP_SESSION.get(url, **kwargs)
+
+
+def _read_bounded_response(resp, max_bytes: int) -> tuple[str, object | None]:
+    if hasattr(resp, "iter_content"):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=16384):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Yanıt boyutu izin verilen sınırı aşıyor")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        enc = getattr(resp, "encoding", None) or "utf-8"
+        text = raw.decode(enc, errors="replace")
+        return text, None
+    text = getattr(resp, "text", "") or ""
+    if len(text.encode("utf-8", errors="ignore")) > max_bytes:
+        raise ValueError("Yanıt boyutu izin verilen sınırı aşıyor")
+    return text, resp
+
+
+def _safe_http_get(
+    url: str,
+    *,
+    allowed_hosts: set[str],
+    timeout: float,
+    max_redirects: int = 0,
+    max_bytes: int = _MAX_RESPONSE_BYTES,
+) -> tuple[int, str, str, object | None] | None:
+    current = url
+    for _ in range(max_redirects + 1):
+        parsed = urlparse(current)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in allowed_hosts:
+            return None
+        resp = _do_get(
+            current,
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        headers = getattr(resp, "headers", None) or {}
+        loc = None
+        if 300 <= resp.status_code < 400:
+            for k, v in headers.items():
+                if str(k).lower() == "location":
+                    loc = str(v)
+                    break
+        if loc:
+            if hasattr(resp, "close"):
+                resp.close()
+            current = urljoin(current, loc)
+            continue
+        try:
+            text, raw_resp = _read_bounded_response(resp, max_bytes)
+            final_url = getattr(resp, "url", None) or current
+            return resp.status_code, final_url, text, raw_resp
+        finally:
+            if hasattr(resp, "close"):
+                resp.close()
+    return None
+
+
 def _lookup_ilacprospektusu(ean: str, timeout: float) -> dict | None:
     """Türkiye ilaç kataloğunu (ilacprospektusu.com) barkod ile sorgular."""
     url = f"https://www.ilacprospektusu.com/ara/ilac?q={ean}"
-    resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout, allow_redirects=True)
-    if resp.status_code != 200:
+    res = _safe_http_get(
+        url,
+        allowed_hosts={"www.ilacprospektusu.com", "ilacprospektusu.com"},
+        timeout=timeout,
+        max_redirects=2,
+    )
+    if res is None:
         return None
-    if "/ilac/" not in (resp.url or ""):
+    status_code, final_url, body_text, _ = res
+    if status_code != 200 or "/ilac/" not in (final_url or ""):
         return None
-    return _extract_ilacprospektusu_fields(resp.text)
+    return _extract_ilacprospektusu_fields(body_text)
 
 
 def _lookup_openfacts(ean: str, subdomain: str, timeout: float) -> dict | None:
     """Open Beauty / Food / Products Facts açık JSON API'lerini sorgular."""
+    host = f"world.{subdomain}.org"
     url = (
-        f"https://world.{subdomain}.org/api/v2/product/{ean}.json"
+        f"https://{host}/api/v2/product/{ean}.json"
         "?fields=product_name,product_name_tr,generic_name_tr,brands,categories"
     )
-    resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
-    if resp.status_code != 200:
+    res = _safe_http_get(url, allowed_hosts={host}, timeout=timeout, max_redirects=0)
+    if res is None:
         return None
-    data = resp.json()
+    status_code, _, body_text, raw_resp = res
+    if status_code != 200:
+        return None
+    data = json.loads(body_text) if body_text else (raw_resp.json() if raw_resp is not None else {})
     if not isinstance(data, dict) or data.get("status") != 1:
         return None
     prod = data.get("product") or {}
@@ -189,10 +490,13 @@ def _lookup_openfacts(ean: str, subdomain: str, timeout: float) -> dict | None:
 def _lookup_upcitemdb(ean: str, timeout: float) -> dict | None:
     """UPCitemdb açık deneme API'sini uluslararası EAN/UPC ürünleri için sorgular."""
     url = f"https://api.upcitemdb.com/prod/trial/lookup?upc={ean}"
-    resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
-    if resp.status_code != 200:
+    res = _safe_http_get(url, allowed_hosts={"api.upcitemdb.com"}, timeout=timeout, max_redirects=0)
+    if res is None:
         return None
-    data = resp.json()
+    status_code, _, body_text, raw_resp = res
+    if status_code != 200:
+        return None
+    data = json.loads(body_text) if body_text else (raw_resp.json() if raw_resp is not None else {})
     items = data.get("items") if isinstance(data, dict) else None
     if not items or not isinstance(items, list):
         return None
@@ -232,43 +536,7 @@ def search_barcode_online(
     timeout: float = DEFAULT_TIMEOUT_SEC,
 ) -> dict:
     """Verilen barkodu internet kaynaklarında sırayla arar ve ilk geçerli eşleşmeyi döner."""
-    catalog_key, ean = _normalize_barcode_for_lookup(barcode)
-    if not ean:
-        return {
-            "found": False,
-            "key": catalog_key,
-            "ean": "",
-            "source": None,
-            "data": None,
-            "tried_sources": [],
-        }
-
-    tried: list[str] = []
-    for source_name, fn in _ordered_sources(ean, kind_hint):
-        tried.append(source_name)
-        try:
-            hit = fn(ean, timeout)
-        except Exception as exc:
-            logger.debug("İnternet barkod araması (%s, %s) başarısız: %s", source_name, ean, exc)
-            continue
-        if hit and hit.get("name"):
-            return {
-                "found": True,
-                "key": catalog_key,
-                "ean": ean,
-                "source": source_name,
-                "data": hit,
-                "tried_sources": tried,
-            }
-
-    return {
-        "found": False,
-        "key": catalog_key,
-        "ean": ean,
-        "source": None,
-        "data": None,
-        "tried_sources": tried,
-    }
+    return _DEFAULT_SERVICE.search_online(barcode, kind_hint=kind_hint, timeout=timeout)
 
 
 def _save_lookup_result(
@@ -282,23 +550,27 @@ def _save_lookup_result(
 ) -> tuple[bool, dict]:
     """İnternetten bulunan ürün bilgisini kataloğa kaydeder veya eksik alanları tamamlar."""
     final_kind = "ilac" if (kind_hint == "ilac" or hit.get("kind") == "ilac") else "urun"
-    with db.get_conn() as conn:
+    with db.get_conn(immediate=True) as conn:
         repo = ProductRepository(conn)
         existing = repo.get_by_key(catalog_key)
         if existing is None:
-            repo.insert(
-                catalog_key,
-                hit["name"],
-                final_kind,
-                hit.get("grp") or None,
-                hit.get("company") or None,
-                None,
-                None,
-                hit.get("reg_type") or "normal",
-                int(hit.get("cold_chain") or 0),
-            )
-            saved = True
-        else:
+            try:
+                repo.insert(
+                    catalog_key,
+                    hit["name"],
+                    final_kind,
+                    hit.get("grp") or None,
+                    hit.get("company") or None,
+                    None,
+                    None,
+                    hit.get("reg_type") or "normal",
+                    int(hit.get("cold_chain") or 0),
+                )
+                saved = True
+            except sqlite3.IntegrityError:
+                existing = repo.get_by_key(catalog_key)
+                saved = False
+        if existing is not None:
             has_name = bool((existing["name"] or "").strip())
             if has_name and not overwrite_existing:
                 saved = False
@@ -372,55 +644,18 @@ def lookup_and_register_barcode(
     timeout: float = DEFAULT_TIMEOUT_SEC,
 ) -> dict:
     """Barkodu internette arar; bulunursa kataloğa kaydedip sonucu döner."""
-    search = search_barcode_online(barcode, kind_hint=kind_hint, timeout=timeout)
-    if not search["found"]:
-        return {
-            "found": False,
-            "saved": False,
-            "key": search["key"],
-            "ean": search["ean"],
-            "source": None,
-            "product": None,
-            "tried_sources": search["tried_sources"],
-        }
-
-    hit = search["data"]
-    if not save_to_catalog:
-        return {
-            "found": True,
-            "saved": False,
-            "key": search["key"],
-            "ean": search["ean"],
-            "source": search["source"],
-            "product": {
-                "key": search["key"],
-                "name": hit["name"],
-                "kind": "ilac" if (kind_hint == "ilac" or hit.get("kind") == "ilac") else "urun",
-                "company": hit.get("company") or "",
-                "grp": hit.get("grp") or "",
-                "reg_type": hit.get("reg_type") or "normal",
-                "cold_chain": bool(hit.get("cold_chain")),
-            },
-            "tried_sources": search["tried_sources"],
-        }
-
-    saved, product = _save_lookup_result(
-        search["key"],
-        hit,
-        search["source"],
+    return _DEFAULT_SERVICE.lookup_and_register(
+        barcode,
         kind_hint=kind_hint,
         user_id=user_id,
+        save_to_catalog=save_to_catalog,
         overwrite_existing=overwrite_existing,
+        timeout=timeout,
     )
-    return {
-        "found": True,
-        "saved": saved,
-        "key": search["key"],
-        "ean": search["ean"],
-        "source": search["source"],
-        "product": product,
-        "tried_sources": search["tried_sources"],
-    }
+
+
+def _record_miss_locked(catalog_key: str, now_mono: float) -> None:
+    _DEFAULT_SERVICE._record_miss_locked(catalog_key, now_mono)
 
 
 def trigger_async_barcode_lookup(
@@ -429,46 +664,5 @@ def trigger_async_barcode_lookup(
     kind_hint: str | None = None,
     user_id: int | None = None,
 ) -> bool:
-    """Okutma hızını etkilemeden arka planda tekil internet barkod araması başlatır."""
-    if not getattr(config, "AUTO_INTERNET_LOOKUP", False):
-        return False
-    catalog_key, ean = _normalize_barcode_for_lookup(key)
-    if not ean:
-        return False
-
-    now_mono = time.monotonic()
-    with _LOOKUP_LOCK:
-        last_miss = _RECENT_MISSES.get(catalog_key)
-        if last_miss is not None and (now_mono - last_miss) < MISS_CACHE_TTL_SEC:
-            return False
-        if catalog_key in _IN_FLIGHT:
-            return False
-        _IN_FLIGHT.add(catalog_key)
-
-    def _worker():
-        try:
-            result = lookup_and_register_barcode(
-                catalog_key,
-                kind_hint=kind_hint,
-                user_id=user_id,
-                save_to_catalog=True,
-                overwrite_existing=False,
-            )
-            if not result["found"]:
-                with _LOOKUP_LOCK:
-                    _RECENT_MISSES[catalog_key] = time.monotonic()
-            else:
-                logger.info(
-                    "İnternetten ürün bulundu ve kataloğa eklendi: %s -> %s (%s)",
-                    catalog_key,
-                    result["product"]["name"],
-                    result["source"],
-                )
-        except Exception:
-            logger.debug("Arka plan barkod araması başarısız: %s", catalog_key, exc_info=True)
-        finally:
-            with _LOOKUP_LOCK:
-                _IN_FLIGHT.discard(catalog_key)
-
-    threading.Thread(target=_worker, name=f"sayim-lookup-{catalog_key[-6:]}", daemon=True).start()
-    return True
+    """Okutma hızını etkilemeden arka planda sınırlı iş havuzuyla tekil internet barkod araması başlatır."""
+    return _DEFAULT_SERVICE.trigger_async(key, kind_hint=kind_hint, user_id=user_id)

@@ -1,14 +1,14 @@
 """İTS iletişim, bildirim iletimi, GTIN ad çözümleme ve karekod mutabakatı iş kuralları."""
 import csv
 import hashlib
+import logging
 import os
 import re
 import threading
 import time
-from io import BytesIO, StringIO
+from io import StringIO
 
 import requests
-from openpyxl import load_workbook
 
 import db
 import gs1
@@ -16,10 +16,12 @@ from repositories.audit_repository import AuditRepository
 from repositories.its_repository import ItsRepository
 from repositories.product_repository import ProductRepository
 from services.errors import ForbiddenError, GatewayError, NotFoundError, ValidationError
-from services.spreadsheet import canonical_gs1
+from services.spreadsheet import MAX_UPLOAD_ROWS, canonical_gs1, load_xlsx_bytes_readonly
 
+logger = logging.getLogger("sayim")
 _ITS_TIMEOUT = (5, 25)
 _ITS_TOKEN_CACHE_TTL_SEC = 600.0
+_MAX_ITS_TOKEN_CACHE = 64
 _its_token_lock = threading.Lock()
 _its_token_cache: dict[tuple[str, str, str], tuple[str, float]] = {}
 
@@ -51,8 +53,15 @@ def _get_cached_its_token(base_url: str, username: str, password: str) -> str | 
 
 def _store_cached_its_token(base_url: str, username: str, password: str, token: str) -> None:
     key = _its_cache_key(base_url, username, password)
+    now_mono = time.monotonic()
     with _its_token_lock:
-        _its_token_cache[key] = (token, time.monotonic() + _ITS_TOKEN_CACHE_TTL_SEC)
+        expired = [k for k, (_, exp) in _its_token_cache.items() if exp <= now_mono]
+        for k in expired:
+            _its_token_cache.pop(k, None)
+        while len(_its_token_cache) >= _MAX_ITS_TOKEN_CACHE and key not in _its_token_cache:
+            oldest_key = min(_its_token_cache, key=lambda k: _its_token_cache[k][1])
+            _its_token_cache.pop(oldest_key, None)
+        _its_token_cache[key] = (token, now_mono + _ITS_TOKEN_CACHE_TTL_SEC)
 
 
 def _invalidate_cached_its_token(base_url: str, username: str, password: str) -> None:
@@ -147,9 +156,11 @@ def _fetch_its_token(base_url: str, username: str, password: str, *, use_cache: 
             url,
             json={"username": username, "password": password},
             timeout=_ITS_TIMEOUT,
+            allow_redirects=False,
         )
     except requests.RequestException as exc:
-        raise _gateway_error(503, f"İTS sunucusuna erişilemiyor: {exc}") from exc
+        logger.warning("İTS token isteği başarısız: %s", exc)
+        raise _gateway_error(503, "İTS sunucusuna şu anda erişilemiyor") from exc
 
     if not resp.ok:
         detail = (resp.text or "").strip()[:300]
@@ -189,6 +200,7 @@ def _forward_its_request(
                 "Content-Type": "application/json",
             },
             timeout=_ITS_TIMEOUT,
+            allow_redirects=False,
         )
         if resp.status_code in (401, 403) and used_cache:
             _invalidate_cached_its_token(base_url, username, password)
@@ -201,9 +213,11 @@ def _forward_its_request(
                     "Content-Type": "application/json",
                 },
                 timeout=_ITS_TIMEOUT,
+                allow_redirects=False,
             )
     except requests.RequestException as exc:
-        raise _gateway_error(503, f"İTS bildirim iletim hatası: {exc}") from exc
+        logger.warning("İTS bildirim iletimi başarısız (%s): %s", endpoint, exc)
+        raise _gateway_error(503, "İTS bildirim sunucusuna şu anda erişilemiyor") from exc
 
     try:
         response_data = resp.json()
@@ -258,13 +272,13 @@ def _parse_its_row_cells(cells: list[str]):
 
 def _extract_its_entries_from_upload(filename: str, raw_bytes: bytes) -> list[list[str]]:
     ext = os.path.splitext(filename or "")[1].lower()
-    if ext not in (".txt", ".csv", ".xlsx", ".xlsm"):
-        raise ValueError("Desteklenen dosya biçimleri: .txt, .csv, .xlsx, .xlsm")
+    if ext not in (".txt", ".csv", ".xlsx"):
+        raise ValueError("Desteklenen dosya biçimleri: .txt, .csv, .xlsx")
     if not raw_bytes:
         raise ValueError("Dosya boş")
 
-    if ext in (".xlsx", ".xlsm"):
-        wb = load_workbook(BytesIO(raw_bytes), read_only=True, data_only=True)
+    if ext == ".xlsx":
+        wb = load_xlsx_bytes_readonly(raw_bytes)
         try:
             if not wb.sheetnames:
                 raise ValueError("Excel dosyasında sayfa bulunamadı")
@@ -274,6 +288,8 @@ def _extract_its_entries_from_upload(filename: str, raw_bytes: bytes) -> list[li
                 cells = [_cell_str(x) for x in (r[:6] if r else [])]
                 if any(cells):
                     out.append(cells)
+                    if len(out) > MAX_UPLOAD_ROWS:
+                        raise ValueError(f"Tek seferde en fazla {MAX_UPLOAD_ROWS} satır karşılaştırılabilir")
             return out
         finally:
             wb.close()
@@ -443,8 +459,9 @@ class ItsService:
                 raw_rows = _extract_its_entries_from_upload(file_storage.filename, file_storage.read())
             except ValueError as e:
                 raise ValidationError(str(e))
-            except Exception as e:
-                raise ValidationError(f"Dosya okunamadı: {e}")
+            except Exception:
+                logger.exception("İTS karşılaştırma dosyası okunamadı")
+                raise ValidationError("Dosya okunamadı; geçerli bir .txt, .csv veya .xlsx dosyası yükleyin")
         else:
             codes = payload.get("codes")
             text = payload.get("text")

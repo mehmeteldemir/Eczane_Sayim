@@ -11,7 +11,18 @@ DEFAULT_DRAIN_TIMEOUT_SEC = 10.0
 
 def is_active() -> bool:
     """Bakım modunun açık olup olmadığını döner."""
-    return _active
+    with _state_cond:
+        return _active
+
+
+def try_enter_request() -> bool:
+    """Bakım modu kapalıysa atomik olarak aktif istek sayacını artırır."""
+    global _in_flight
+    with _state_cond:
+        if _active:
+            return False
+        _in_flight += 1
+        return True
 
 
 def active_request_count() -> int:
@@ -58,7 +69,9 @@ def maintenance_window(
         while _in_flight > target:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
+                _active = False
+                _state_cond.notify_all()
+                raise RuntimeError("Aktif istekler zamanında tamamlanamadı; geri yükleme iptal edildi")
             _state_cond.wait(timeout=remaining)
     try:
         yield

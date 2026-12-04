@@ -70,16 +70,42 @@ class DashboardRepository:
 
     def session_stock_progress(self, import_id: int, session_id: int) -> tuple[int, int]:
         """Stok kaydındaki toplam ürün sayısını ve bu oturumda sayılan eşleşen sayıyı döner."""
-        sp = self._connection.execute(
-            "SELECT COUNT(*) FROM stock_items WHERE import_id=?", (import_id,)
-        ).fetchone()[0]
-        cs = self._connection.execute(
-            "SELECT COUNT(DISTINCT ci.key) FROM count_items ci "
-            "JOIN stock_items si ON si.key = ci.key AND si.import_id = ? "
-            "WHERE ci.session_id=? AND ci.deleted=0",
-            (import_id, session_id),
-        ).fetchone()[0]
-        return sp, cs
+        return self.batch_session_stock_progress([(session_id, import_id)]).get(session_id, (0, 0))
+
+    def batch_session_stock_progress(self, pairs: list[tuple[int, int]]) -> dict[int, tuple[int, int]]:
+        """Açık oturumların stok toplamı ve sayılan eşleşen sayısını toplu sorgularla döner."""
+        if not pairs:
+            return {}
+        imp_ids = sorted({imp_id for _, imp_id in pairs if imp_id})
+        sids = sorted({sid for sid, _ in pairs})
+        if not imp_ids or not sids:
+            return {}
+
+        imp_ph = ",".join("?" for _ in imp_ids)
+        stock_counts = {
+            r["import_id"]: r["cnt"]
+            for r in self._connection.execute(
+                f"SELECT import_id, COUNT(*) AS cnt FROM stock_items "
+                f"WHERE import_id IN ({imp_ph}) GROUP BY import_id",
+                imp_ids,
+            )
+        }
+        sid_ph = ",".join("?" for _ in sids)
+        counted_map = {
+            r["session_id"]: r["cnt"]
+            for r in self._connection.execute(
+                f"SELECT s.id AS session_id, COUNT(DISTINCT ci.key) AS cnt "
+                f"FROM count_sessions s "
+                f"JOIN count_items ci ON ci.session_id = s.id AND ci.deleted = 0 "
+                f"JOIN stock_items si ON si.import_id = s.stock_import_id AND si.key = ci.key "
+                f"WHERE s.id IN ({sid_ph}) GROUP BY s.id",
+                sids,
+            )
+        }
+        return {
+            sid: (stock_counts.get(imp_id, 0), counted_map.get(sid, 0))
+            for sid, imp_id in pairs
+        }
 
     def hourly_activity(self, start_str: str) -> dict[str, tuple[int, int]]:
         """Saatlik okutma ve adet dağılımını döner."""

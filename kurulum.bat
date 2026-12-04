@@ -97,7 +97,7 @@ if errorlevel 1 (
 )
 
 echo [5/5] Kurulum dogrulaniyor...
-"%VENV_PY%" -c "import flask, waitress, werkzeug, pandas, openpyxl, requests; print('[OK] Tum kutuphaneler dogrulandi.')"
+"%VENV_PY%" -c "import flask, waitress, werkzeug, pandas, openpyxl, requests, cheroot, cryptography, qrcode, fpdf, defusedxml, PIL; print('[OK] Tum kutuphaneler dogrulandi.')"
 if errorlevel 1 (
     echo [HATA] Kutuphane dogrulamasi basarisiz oldu.
     pause

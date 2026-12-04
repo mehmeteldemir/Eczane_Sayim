@@ -295,8 +295,9 @@ def test_its_canli_ortam_yetkili_yasakli_ve_token_onbellek(monkeypatch):
 
     token_calls = 0
 
-    def _fake_post(url, json=None, headers=None, timeout=None):
+    def _fake_post(url, json=None, headers=None, timeout=None, allow_redirects=True):
         nonlocal token_calls
+        assert allow_redirects is False
         assert isinstance(timeout, tuple) and len(timeout) == 2
         if url.endswith("/token/app/token/"):
             token_calls += 1
@@ -427,12 +428,12 @@ def test_pdf_protocol_renderer_turkce_ve_dijital_imza_icerir():
         "created_at": "2026-11-28 09:00:00",
         "closed_at": "2026-11-28 18:30:00",
         "ph_id": 1,
-        "ph_name": "Şifa Eczanesi",
-        "ph_district": "Çankaya",
-        "ph_pharmacist": "Ecz. İpek Güneş",
-        "ph_phone": "03125550000",
-        "ph_gln": "8680001000001",
-        "ph_address": "Atatürk Bulvarı No:12 Çankaya/Ankara",
+        "pharmacy_name": "Şifa Eczanesi",
+        "pharmacy_district": "Çankaya",
+        "pharmacy_pharmacist": "Ecz. İpek Güneş",
+        "pharmacy_phone": "03125550000",
+        "pharmacy_gln": "8680001000001",
+        "pharmacy_address": "Atatürk Bulvarı No:12 Çankaya/Ankara",
     }
     summary = {
         "products": 2,
@@ -478,3 +479,50 @@ def test_pdf_protocol_renderer_turkce_ve_dijital_imza_icerir():
     pdf_bytes = buf.getvalue()
     assert pdf_bytes.startswith(b"%PDF-")
     assert len(pdf_bytes) > 10_000
+
+
+def test_services_katmani_hamSqlVeyaExecuteIcermez():
+    import re
+
+    sql_pattern = re.compile(
+        r"\b(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b",
+        re.IGNORECASE | re.DOTALL,
+    )
+    service_files = list((ROOT / "services").glob("*.py"))
+
+    for path in service_files:
+        source = path.read_text(encoding="utf-8")
+        assert ".execute(" not in source, f"{path.name} içinde doğrudan .execute( çağrısı bulunmamalı"
+        tree = ast.parse(source, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert not sql_pattern.search(node.value), (
+                    f"{path.name}:{node.lineno} içinde ham SQL ifadesi bulundu: {node.value[:60]!r}"
+                )
+
+
+def test_tumApiUcNoktalari_kimlikDogrulamaVeyaAcikAllowlistte():
+    public_api_paths = {"/api/health", "/api/login", "/api/events"}
+    application = flask_app.create_app()
+    application.config["TESTING"] = True
+    client = application.test_client()
+
+    api_rules = [
+        rule for rule in application.url_map.iter_rules()
+        if rule.rule.startswith("/api/")
+    ]
+    assert len(api_rules) >= 25
+
+    for rule in api_rules:
+        if rule.rule in public_api_paths:
+            continue
+        concrete_path = rule.rule
+        for arg in rule.arguments:
+            concrete_path = concrete_path.replace(f"<int:{arg}>", "1").replace(f"<{arg}>", "testkey")
+        methods = [m for m in (rule.methods or set()) if m not in {"HEAD", "OPTIONS"}]
+        assert methods, f"{rule.rule} için HTTP metodu tanımlı değil"
+        for method in methods:
+            resp = client.open(concrete_path, method=method)
+            assert resp.status_code == 401, (
+                f"{method} {rule.rule} kimliksiz istekte 401 yerine {resp.status_code} döndü"
+            )

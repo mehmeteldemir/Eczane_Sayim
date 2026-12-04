@@ -250,6 +250,62 @@ class CountRepository:
             (raw_like, folded_q, raw_like),
         ).fetchall()
 
+    @staticmethod
+    def build_items_query(sess, args: dict, user: dict) -> tuple[str, list, bool, bool]:
+        """Sayım okutma listesi ve Excel aktarımı için filtreli SQL FROM/WHERE parçasını kurar."""
+        q = (args.get("q") or "").strip()
+        kind = (args.get("kind") or "").strip()
+        area = (args.get("area") or "").strip()
+        user_id = args.get("user_id")
+        count_pass_filter = args.get("count_pass")
+        staff = user["role"] in ("admin", "yetkili")
+        mine = bool(args.get("mine")) or not staff
+        include_deleted = staff and bool(args.get("include_deleted"))
+
+        where, params = ["ci.session_id = ?"], [sess["id"]]
+        if mine:
+            where.append("ci.user_id = ?")
+            params.append(user["id"])
+        elif staff and user_id:
+            where.append("ci.user_id = ?")
+            params.append(user_id)
+        if staff and count_pass_filter in (1, 2):
+            where.append("ci.count_pass = ?")
+            params.append(count_pass_filter)
+        if kind in ("ilac", "urun"):
+            where.append("ci.kind = ?")
+            params.append(kind)
+        if area:
+            where.append("ci.area = ?")
+            params.append(area)
+        if not include_deleted:
+            where.append("ci.deleted = 0")
+        if q:
+            like = f"%{q}%"
+            if staff and not mine:
+                where.append(
+                    "(ci.key LIKE ? OR p.name LIKE ? OR si.name LIKE ? "
+                    "OR ci.serial LIKE ? OR ci.lot LIKE ? OR ci.area LIKE ? "
+                    "OR u.username LIKE ? OR u.full_name LIKE ?)"
+                )
+                params += [like] * 8
+            else:
+                where.append(
+                    "(ci.key LIKE ? OR p.name LIKE ? OR si.name LIKE ? "
+                    "OR ci.serial LIKE ? OR ci.lot LIKE ?)"
+                )
+                params += [like] * 5
+
+        w = " AND ".join(where)
+        base = (
+            "FROM count_items ci JOIN users u ON u.id = ci.user_id "
+            "LEFT JOIN products p ON p.key = ci.key "
+            "LEFT JOIN stock_items si ON si.import_id = ? AND si.key = ci.key "
+            "WHERE " + w
+        )
+        base_params = [sess["stock_import_id"]] + params
+        return base, base_params, mine, include_deleted
+
     def count_items_filtered(self, base_sql: str, base_params: list) -> int:
         """Filtreye uyan sayım kalemi sayısını döner."""
         return self._connection.execute("SELECT COUNT(*) " + base_sql, base_params).fetchone()[0]

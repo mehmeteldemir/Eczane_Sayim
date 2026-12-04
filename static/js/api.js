@@ -1,22 +1,71 @@
 const TOKEN_KEY = "sayim_token";
+const CSRF_COOKIE_NAME = "sayim_csrf";
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 let unauthorizedHandler = null;
+let sessionActive = false;
+let handlingUnauthorized = false;
+
+export function getCsrfToken() {
+  try {
+    const parts = (document.cookie || "").split(";");
+    for (const part of parts) {
+      const idx = part.indexOf("=");
+      if (idx === -1) continue;
+      if (part.slice(0, idx).trim() === CSRF_COOKIE_NAME) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+  } catch { /* ignore */ }
+  return "";
+}
 
 export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn;
 }
 
+export function markAuthenticated(active) {
+  sessionActive = Boolean(active);
+  if (active) handlingUnauthorized = false;
+}
+
 export function getToken() {
-  return localStorage.getItem(TOKEN_KEY) || "";
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
 }
 
 export function setToken(token) {
-  if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_KEY);
-    closeAllServerEvents();
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_KEY, token);
+      sessionActive = true;
+      handlingUnauthorized = false;
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+      sessionActive = false;
+      closeAllServerEvents();
+    }
+  } catch {
+    if (token) {
+      sessionActive = true;
+      handlingUnauthorized = false;
+    } else {
+      sessionActive = false;
+      closeAllServerEvents();
+    }
   }
+}
+
+function triggerUnauthorized() {
+  if (!unauthorizedHandler || handlingUnauthorized) return;
+  if (!sessionActive && !getToken()) return;
+  handlingUnauthorized = true;
+  sessionActive = false;
+  setToken("");
+  unauthorizedHandler();
 }
 
 export async function apiFetch(path, opts = {}) {
@@ -30,6 +79,10 @@ export async function apiFetch(path, opts = {}) {
   const headers = {};
   const token = getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (MUTATING_METHODS.has(String(method).toUpperCase())) {
+    const csrf = getCsrfToken();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+  }
 
   let payload = body;
   if (body !== undefined && !isForm && typeof body !== "string") {
@@ -42,7 +95,13 @@ export async function apiFetch(path, opts = {}) {
 
   let resp;
   try {
-    resp = await fetch(path, { method, headers, body: payload, signal: controller.signal });
+    resp = await fetch(path, {
+      method,
+      headers,
+      body: payload,
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
   } catch (networkErr) {
     const isTimeout = networkErr?.name === "AbortError";
     const err = new Error(
@@ -68,9 +127,8 @@ export async function apiFetch(path, opts = {}) {
     }
   }
 
-  if (resp.status === 401 && data.code !== "its_auth_failed" && !skipAuthRedirect && unauthorizedHandler) {
-    setToken("");
-    unauthorizedHandler();
+  if (resp.status === 401 && data.code !== "its_auth_failed" && !skipAuthRedirect) {
+    triggerUnauthorized();
   }
 
   if (!resp.ok || data.ok === false) {
@@ -91,7 +149,11 @@ export async function downloadFile(path, fallbackName, { timeoutMs = 60000 } = {
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
   let resp;
   try {
-    resp = await fetch(path, { headers, signal: controller.signal });
+    resp = await fetch(path, {
+      headers,
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
   } catch (networkErr) {
     const isTimeout = networkErr?.name === "AbortError";
     throw new Error(
@@ -102,9 +164,8 @@ export async function downloadFile(path, fallbackName, { timeoutMs = 60000 } = {
   } finally {
     if (timer) clearTimeout(timer);
   }
-  if (resp.status === 401 && unauthorizedHandler) {
-    setToken("");
-    unauthorizedHandler();
+  if (resp.status === 401) {
+    triggerUnauthorized();
     throw new Error("Oturum süresi doldu");
   }
   if (!resp.ok) {
@@ -229,7 +290,7 @@ function closeSharedSource() {
 
 async function ensureLeaderStream() {
   if (!sseListeners.size || sharedBusy || typeof window.EventSource === "undefined") return;
-  if (!getToken()) return;
+  if (!sessionActive && !getToken()) return;
 
   if (!tryClaimLeaderLease()) {
     if (sharedSource) closeSharedSource();
@@ -289,7 +350,7 @@ async function ensureLeaderStream() {
       if (mySeq !== connectSeq) return;
       closeSharedSource();
       notifySseState();
-      if (sseListeners.size && getToken()) {
+      if (sseListeners.size && (sessionActive || getToken())) {
         reconnectTimer = setTimeout(() => ensureLeaderStream(), 5000);
       }
     };
@@ -297,7 +358,7 @@ async function ensureLeaderStream() {
     if (mySeq !== connectSeq) return;
     closeSharedSource();
     notifySseState();
-    if (sseListeners.size && getToken()) {
+    if (sseListeners.size && (sessionActive || getToken())) {
       reconnectTimer = setTimeout(() => ensureLeaderStream(), 8000);
     }
   }

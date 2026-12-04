@@ -2,61 +2,38 @@
 import base64
 import binascii
 import csv
-import hashlib
-import json
 from datetime import date, datetime, timedelta
+import hashlib
 from io import BytesIO, StringIO
+import json
 
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+from PIL import Image, UnidentifiedImageError
 
 import config
 import db
 from core_time import fmt_date_tr, now, now_str
 from repositories.audit_repository import AuditRepository
 from repositories.report_repository import ReportRepository
-from services.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from services.blind_reconciliation import (
+    get_blind_comparison as _get_blind_comparison_impl,
+    resolve_blind_conflict as _resolve_blind_conflict_impl,
+    resolve_blind_qty as _resolve_blind_qty,
+)
+from services.domain_constants import REG_LABELS, ROLE_LABELS, SIGNATURE_ROLES
+from services.errors import ConflictError, NotFoundError, ValidationError
 from services.pdf_protocol_renderer import render_protocol_pdf
+from services.report_excel_exporter import (
+    DIFF_STATUSES,
+    STATUS_LABELS,
+    build_expiry_actions_workbook,
+    build_expiry_analysis_workbook,
+    build_operations_workbook,
+    build_report_workbook,
+    build_stock_export_workbook,
+)
 from services.session_service import can_see_session
-from services.spreadsheet import canonical_gs1
+from services.spreadsheet import canonical_gs1, sanitize_csv_text, workbook_to_bytes
 
-STATUS_LABELS = {
-    "esit": "Eşit",
-    "tolerans": "Tolerans içinde",
-    "eksik": "Eksik",
-    "fazla": "Fazla",
-    "sayilmadi": "Sayılmadı",
-    "stokta_yok": "Stokta yok",
-}
-STATUS_FILL = {
-    "esit": "C6EFCE",
-    "tolerans": "FFF2CC",
-    "eksik": "FFC7CE",
-    "fazla": "FFEB9C",
-    "sayilmadi": "F4B084",
-    "stokta_yok": "D9D2E9",
-}
-DIFF_STATUSES = ("eksik", "fazla", "sayilmadi", "stokta_yok")
-SESSION_STATUS = {"acik": "Açık", "kilitli": "Kilitli", "kapali": "Kapalı"}
-REG_LABELS = {
-    "normal": "Normal",
-    "kirmizi": "Kırmızı Reçete",
-    "yesil": "Yeşil Reçete",
-    "mor": "Mor Reçete",
-    "turuncu": "Turuncu Reçete",
-    "kontrole_tabi": "Kontrole Tabi",
-}
-SIGNATURE_ROLES = {
-    "sorumlu": "Sayım Sorumlusu",
-    "eczaci": "Eczacı / Mesul Müdür",
-    "denetci": "Kontrol / Onay",
-}
-ROLE_LABELS = {
-    "admin": "Yönetici",
-    "yetkili": "Yetkili",
-    "sayimci": "Sayımcı",
-}
 _TR_MONTHS = (
     "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
     "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
@@ -70,7 +47,6 @@ _EXPIRY_BUCKETS = (
     ("m12_plus", "12+ Ay"),
     ("no_expiry", "SKT Yok"),
 )
-HEADER_FILL = PatternFill("solid", fgColor="1F3864")
 
 _TR = str.maketrans("İIıÇçĞğÖöŞşÜü", "iiiccggoossuu")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -128,31 +104,7 @@ def _skt_status(expiry):
 
 
 def _csv_safe(v) -> str:
-    s = str(v or "")
-    return ("'" + s) if s[:1] in ("=", "+", "-", "@") else s
-
-
-def _add(ws, values) -> None:
-    ws.append(values)
-    for c in ws[ws.max_row]:
-        if isinstance(c.value, str) and c.value[:1] in ("=", "+", "-", "@"):
-            c.data_type = "s"
-
-
-def _header(ws, headers, widths) -> None:
-    ws.append(headers)
-    for i, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
-    for c in ws[1]:
-        c.font = Font(bold=True, color="FFFFFF")
-        c.fill = HEADER_FILL
-        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    ws.freeze_panes = "A2"
-
-
-def _finish(ws) -> None:
-    if ws.max_row > 1:
-        ws.auto_filter.ref = ws.dimensions
+    return sanitize_csv_text(v)
 
 
 def _build_rows(repo: ReportRepository, sess) -> list[dict]:
@@ -179,15 +131,7 @@ def _build_rows(repo: ReportRepository, sess) -> list[dict]:
             p1 = round(float(c["p1_qty"]), 3) if c else 0.0
             p2 = round(float(c["p2_qty"]), 3) if c else 0.0
             res_row = resolutions.get(key)
-            if res_row is not None:
-                cnt = round(float(res_row["resolved_qty"]), 3)
-                b_status = "onaylandi"
-            elif p1 == p2:
-                cnt = p1
-                b_status = "eslesti"
-            else:
-                cnt = p1
-                b_status = "uyusmazlik"
+            cnt, b_status = _resolve_blind_qty(p1, p2, res_row)
             blind_meta = {
                 "pass1_qty": _num(p1),
                 "pass2_qty": _num(p2),
@@ -288,129 +232,6 @@ def _summarize(rows: list[dict]) -> dict:
     }
 
 
-def _build_workbook(repo: ReportRepository, sess, rows: list[dict], summary: dict) -> Workbook:
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Özet"
-    ws.column_dimensions["A"].width = 38
-    ws.column_dimensions["B"].width = 30
-    lots = repo.get_lot_rows(sess["id"], sess["stock_import_id"])
-    expired = near = 0
-    for r in lots:
-        _, label = _skt_status(r["expiry"])
-        if label == "Geçmiş":
-            expired += r["qty"]
-        elif label == "Yakın":
-            near += r["qty"]
-    info = [("Oturum", sess["name"])]
-    if sess["ph_id"]:
-        info.extend([
-            ("Eczane Adı", sess["pharmacy_name"]),
-            ("Semt", sess["pharmacy_district"]),
-            ("Eczacı Adı Soyadı", sess["pharmacy_pharmacist"]),
-            ("Telefon", sess["pharmacy_phone"]),
-        ])
-        if sess["pharmacy_gln"]:
-            info.append(("GLN No", sess["pharmacy_gln"]))
-        if sess["pharmacy_address"]:
-            info.append(("Adres", sess["pharmacy_address"]))
-    info.extend([
-        ("Durum", SESSION_STATUS.get(sess["status"], sess["status"])),
-        ("Stok kaydı", sess["stock_name"] or "Bağlı değil"),
-        ("Rapor zamanı", fmt_date_tr(now())),
-        ("Tolerans (adet)", config.DIFF_TOLERANCE_QTY),
-        ("Tolerans (%)", config.DIFF_TOLERANCE_PCT),
-        (None, None),
-    ])
-    for label, v in info:
-        _add(ws, [label, v])
-    for k, label in STATUS_LABELS.items():
-        _add(ws, [f"{label} (ürün sayısı)", summary["status_counts"][k]])
-        ws.cell(ws.max_row, 1).fill = PatternFill("solid", fgColor=STATUS_FILL[k])
-    for label, v in [
-        (None, None),
-        ("Stok listesindeki ürün sayısı", summary["stock_products"]),
-        ("Bunlardan sayılan ürün sayısı", summary["counted_of_stock"]),
-        ("Sayılma oranı (%)", summary["counted_pct"]),
-        ("Toplam stok (adet)", _num(summary["stock_total"])),
-        ("Toplam sayılan (adet)", _num(summary["counted_total"])),
-        ("Toplam fark (adet)", _num(summary["diff_total"])),
-        (None, None),
-        ("SKT'si geçmiş ilaç (adet)", _num(expired)),
-        (f"SKT'si {config.EXPIRY_WARN_DAYS} gün içinde dolacak ilaç (adet)", _num(near)),
-    ]:
-        _add(ws, [label, v])
-    if summary.get("special_products"):
-        for label, v in [
-            (None, None),
-            ("Kontrole tabi / soğuk zincir ürün sayısı", summary["special_products"]),
-            ("Kontrole tabi / soğuk zincir farklı ürün sayısı", summary["special_diff_products"]),
-            ("Soğuk zincir (+2/+8 °C) ürün sayısı", summary["cold_chain_products"]),
-            ("Soğuk zincir farklı ürün sayısı", summary["cold_chain_diff_products"]),
-        ]:
-            _add(ws, [label, v])
-    for row in ws.iter_rows(min_col=1, max_col=1):
-        if row[0].value:
-            row[0].font = Font(bold=True)
-
-    heads = [
-        "Barkod", "Ürün Adı", "Grup", "Tür", "Stok", "Sayılan", "Fark", "Durum",
-        "Reçete / Mevzuat", "Soğuk Zincir",
-    ]
-    widths = [18, 44, 16, 10, 10, 10, 10, 18, 17, 13]
-
-    def fill_sheet(sheet, data):
-        _header(sheet, heads, widths)
-        for r in data:
-            reg_lbl = REG_LABELS.get(r.get("reg_type") or "normal", r.get("reg_type") or "Normal")
-            _add(sheet, [
-                r["key"], r["name"], r["group"], "İlaç" if r["kind"] == "ilac" else "Ürün",
-                None if r["stock"] is None else _num(r["stock"]),
-                _num(r["counted"]), _num(r["diff"]), r["label"],
-                reg_lbl, "Evet" if r.get("cold_chain") else "Hayır",
-            ])
-            sheet.cell(sheet.max_row, 1).number_format = "@"
-            sheet.cell(sheet.max_row, 8).fill = PatternFill("solid", fgColor=STATUS_FILL[r["status"]])
-        _finish(sheet)
-
-    by_name = sorted(rows, key=lambda r: (_fold(r["name"] or r["key"]), r["key"]))
-    fill_sheet(wb.create_sheet("Karşılaştırma"), by_name)
-    diffs = sorted([r for r in rows if r["status"] in DIFF_STATUSES], key=lambda r: -abs(r["diff"]))
-    fill_sheet(wb.create_sheet("Farklılar"), diffs)
-
-    ws = wb.create_sheet("İlaç LOT-SKT")
-    _header(
-        ws,
-        ["Barkod", "Ürün Adı", "LOT", "SKT", "Adet", "Kalan Gün", "SKT Durumu"],
-        [18, 44, 16, 12, 8, 11, 14],
-    )
-    skt_fill = {"Geçmiş": "FFC7CE", "Yakın": "FFEB9C"}
-    for r in lots:
-        days, label = _skt_status(r["expiry"])
-        _add(ws, [r["key"], r["name"] or "", r["lot"] or "", fmt_date_tr(r["expiry"]), _num(r["qty"]), days, label])
-        ws.cell(ws.max_row, 1).number_format = "@"
-        if label in skt_fill:
-            ws.cell(ws.max_row, 7).fill = PatternFill("solid", fgColor=skt_fill[label])
-    _finish(ws)
-
-    if config.EXPORT_DETAIL_SHEET:
-        ws = wb.create_sheet("Okutmalar")
-        _header(
-            ws,
-            ["No", "Zaman", "Kullanıcı", "Barkod", "Ürün Adı", "Tür", "Seri", "LOT", "SKT", "Adet", "Bölge"],
-            [7, 20, 14, 18, 40, 8, 18, 14, 12, 7, 14],
-        )
-        for r in repo.iter_detail_scans(sess["id"], sess["stock_import_id"]):
-            _add(ws, [
-                r["id"], fmt_date_tr(r["created_at"]), r["username"], r["key"], r["name"] or "",
-                "İlaç" if r["kind"] == "ilac" else "Ürün", r["serial"] or "",
-                r["lot"] or "", fmt_date_tr(r["expiry"]), r["qty"], r["area"] or "",
-            ])
-            ws.cell(ws.max_row, 4).number_format = "@"
-        _finish(ws)
-    return wb
-
-
 def _area_hints_map(repo: ReportRepository, sid: int) -> dict[str, str]:
     grouped: dict[str, list[str]] = {}
     for r in repo.get_area_unit_rows(sid):
@@ -420,6 +241,9 @@ def _area_hints_map(repo: ReportRepository, sid: int) -> dict[str, str]:
 
 def _list_recount_tasks(repo: ReportRepository, sess, user: dict) -> dict:
     show_stock = user["role"] != "sayimci" or config.SHOW_STOCK_TO_COUNTER
+    blind = bool(sess["blind_mode"]) if "blind_mode" in sess.keys() else False
+    blind_counts = repo.get_blind_counts_map(sess["id"]) if blind else {}
+    resolutions = repo.get_blind_resolutions_map(sess["id"]) if blind else {}
     rows = repo.list_recount_tasks_rows(sess["id"], sess["stock_import_id"])
     tasks = []
     pending_cnt = checked_cnt = 0
@@ -429,7 +253,14 @@ def _list_recount_tasks(repo: ReportRepository, sess, user: dict) -> dict:
         else:
             pending_cnt += 1
         exp_st = r["expected_stock"] if (show_stock and r["expected_stock"] is not None) else None
-        live_cnt = int(r["live_counted"] or 0)
+        if blind:
+            bc = blind_counts.get(r["key"])
+            p1 = round(float(bc["p1_qty"]), 3) if bc else 0.0
+            p2 = round(float(bc["p2_qty"]), 3) if bc else 0.0
+            resolved_val, _ = _resolve_blind_qty(p1, p2, resolutions.get(r["key"]))
+            live_cnt = int(round(resolved_val))
+        else:
+            live_cnt = int(r["live_counted"] or 0)
         item = {
             "id": r["id"],
             "key": r["key"],
@@ -565,7 +396,18 @@ def _build_expiry_actions(repo: ReportRepository, sess, days_threshold: int) -> 
     }
 
 
-def _compute_session_hash(sess, summary: dict) -> str:
+def _compute_session_hash(sess, summary: dict, rows: list[dict] | None = None) -> str:
+    row_digest_items = []
+    if rows is not None:
+        row_digest_items = [
+            [
+                r["key"],
+                r.get("stock"),
+                r.get("counted"),
+                r.get("price"),
+            ]
+            for r in sorted(rows, key=lambda item: item["key"])
+        ]
     payload = json.dumps(
         {
             "sid": sess["id"],
@@ -574,6 +416,7 @@ def _compute_session_hash(sess, summary: dict) -> str:
             "products": summary.get("products", 0),
             "counted": summary.get("counted_total", 0),
             "diff": summary.get("diff_total", 0),
+            "rows": row_digest_items,
         },
         sort_keys=True,
     )
@@ -592,6 +435,14 @@ def _validate_signature_png(sig_data: str) -> str | None:
     except (binascii.Error, ValueError):
         return "İmza verisi geçerli Base64 formatında değil"
     if len(raw_bytes) < 45 or not raw_bytes.startswith(_PNG_MAGIC) or raw_bytes[12:16] != b"IHDR":
+        return "İmza verisi geçerli bir PNG görseli değil"
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            if img.format != "PNG" or width < 1 or height < 1 or width > 2000 or height > 1000:
+                return "İmza görsel boyutları geçersiz"
+            img.verify()
+    except (UnidentifiedImageError, OSError, ValueError):
         return "İmza verisi geçerli bir PNG görseli değil"
     return None
 
@@ -983,7 +834,12 @@ class ReportService:
         kind = query_args.get("kind")
         reg_type = (query_args.get("reg_type") or "").strip()
         cold_chain = (query_args.get("cold_chain") or "").strip()
-        special = (query_args.get("special") or "").strip()
+        raw_special = query_args.get("special")
+        special = (
+            raw_special
+            if isinstance(raw_special, bool)
+            else str(raw_special or "").strip().lower() in ("1", "true")
+        )
         q = _fold(query_args.get("q") or "").strip()
         min_diff_val = query_args.get("min_diff_value")
 
@@ -1114,12 +970,12 @@ class ReportService:
             repo = self._repo_cls(conn)
             sess = self._require_session(repo, sid)
             rows = _build_rows(repo, sess)
-            wb = _build_workbook(repo, sess, rows, _summarize(rows))
+            wb = build_report_workbook(
+                repo, sess, rows, _summarize(rows),
+                skt_status_fn=_skt_status, num_fn=_num, fold_fn=_fold,
+            )
             self._audit_cls(conn).record(user_id, "rapor_indirildi", f"oturum={sid}")
-        buf = BytesIO()
-        wb.save(buf)
-        buf.seek(0)
-        return buf
+        return workbook_to_bytes(wb)
 
     def export_pdf_protocol(self, sid: int, user_id: int) -> tuple[BytesIO, str]:
         """Dijital imzalı resmi A4 PDF sayım tutanağını (BytesIO, dosya adı) olarak üretir."""
@@ -1128,7 +984,7 @@ class ReportService:
             sess = self._require_session(repo, sid)
             rows = _build_rows(repo, sess)
             summary = _summarize(rows)
-            record_hash = _compute_session_hash(sess, summary)
+            record_hash = _compute_session_hash(sess, summary, rows)
             sig_rows = repo.list_signatures(sid)
             self._audit_cls(conn).record(user_id, "pdf_tutanak_indirildi", f"oturum={sid}")
 
@@ -1183,11 +1039,11 @@ class ReportService:
         writer.writerow(["GTIN", "SeriNo", "LOT", "SKT", "Karekod", "UrunAdi", "Bolge", "OkutmaZamani"])
         for r in rows:
             writer.writerow([
-                r["key"],
-                r["serial"] or "",
-                r["lot"] or "",
+                _csv_safe(r["key"]),
+                _csv_safe(r["serial"] or ""),
+                _csv_safe(r["lot"] or ""),
                 fmt_date_tr(r["expiry"]),
-                canonical_gs1(r),
+                _csv_safe(canonical_gs1(r)),
                 _csv_safe(r["name"]),
                 _csv_safe(r["area"]),
                 fmt_date_tr(r["created_at"]),
@@ -1219,7 +1075,7 @@ class ReportService:
             writer.writerow(["Barkod", "UrunAdi", "SayilanAdet", "Tur"])
             for r in rows:
                 writer.writerow([
-                    r["key"],
+                    _csv_safe(r["key"]),
                     _csv_safe(r["name"]),
                     _num(r["counted"]),
                     "İlaç" if r["kind"] == "ilac" else "Ürün",
@@ -1230,19 +1086,9 @@ class ReportService:
                 "text/csv; charset=utf-8",
             )
 
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Sayım Stok Aktarım"
-        _header(ws, ["Barkod", "Ürün Adı", "Sayılan Adet", "Tür"], [18, 44, 14, 10])
-        for r in rows:
-            _add(ws, [r["key"], r["name"], _num(r["counted"]), "İlaç" if r["kind"] == "ilac" else "Ürün"])
-            ws.cell(ws.max_row, 1).number_format = "@"
-        _finish(ws)
-        buf = BytesIO()
-        wb.save(buf)
-        buf.seek(0)
+        wb = build_stock_export_workbook(rows, num_fn=_num)
         return (
-            buf,
+            workbook_to_bytes(wb),
             f"eczane_stok_aktarim_{sid}_{ts_tag}.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -1252,17 +1098,28 @@ class ReportService:
         with self._conn() as conn:
             repo = self._repo_cls(conn)
             sess = self._require_session(repo, sid)
+            blind = bool(sess["blind_mode"]) if "blind_mode" in sess.keys() else False
             imp = sess["stock_import_id"]
             st = repo.get_stock_item(imp, key) if imp else None
             prod = repo.get_product_meta(key)
-            cnt_row = repo.get_product_count_agg(sid, key)
+            if blind:
+                bc = repo.get_blind_product_agg(sid, key)
+                res_row = repo.get_blind_resolution(sid, key)
+                p1 = round(float(bc["p1_qty"]), 3)
+                p2 = round(float(bc["p2_qty"]), 3)
+                resolved_val, _ = _resolve_blind_qty(p1, p2, res_row)
+                counted_qty = _num(resolved_val)
+                drug_hits = bc["drugs"]
+            else:
+                cnt_row = repo.get_product_count_agg(sid, key)
+                counted_qty = _num(cnt_row["qty"])
+                drug_hits = cnt_row["drugs"]
 
             stock_qty = _num(st["qty"]) if st else None
-            counted_qty = _num(cnt_row["qty"])
             diff = _num(counted_qty - (stock_qty or 0))
             st_code = _status(float(st["qty"]) if st else None, float(counted_qty), float(diff))
             name = st["name"] if st and st["name"] else (prod["name"] if prod and prod["name"] else "")
-            kind = "ilac" if (cnt_row["drugs"] > 0 or (prod and prod["kind"] == "ilac")) else "urun"
+            kind = "ilac" if (drug_hits > 0 or (prod and prod["kind"] == "ilac")) else "urun"
             price = round(float(prod["price"]), 2) if prod and prod["price"] is not None else None
 
             by_user_area = [dict(r) for r in repo.get_product_user_area_breakdown(sid, key)]
@@ -1462,45 +1319,9 @@ class ReportService:
                 "text/plain; charset=utf-8",
             )
 
-        wb = Workbook()
-        ws_comp = wb.active
-        ws_comp.title = "Firma Bazlı Özet"
-        _header(
-            ws_comp,
-            ["Firma / Ruhsat Sahibi", "Kalem Sayısı", "İmha Adedi (SKT Geçmiş)", f"İade Adedi (≤{days} Gün)", "Toplam Riskli Adet"],
-            [34, 14, 22, 22, 18],
-        )
-        for c in data["by_company"]:
-            _add(ws_comp, [c["company"], c["item_count"], c["expired_units"], c["near_units"], c["total_units"]])
-        _finish(ws_comp)
-
-        cols_h = ["Aksiyon", "Firma", "Barkod", "Ürün Adı", "LOT", "SKT", "Kalan Gün", "Adet", "Raf / Bölge", "Reçete / Soğuk Zincir"]
-        cols_w = [20, 28, 18, 42, 15, 12, 11, 9, 18, 22]
-
-        def _fill_action_sheet(sheet, items_subset):
-            _header(sheet, cols_h, cols_w)
-            for it in items_subset:
-                tags = []
-                if it["reg_type"] != "normal":
-                    tags.append(REG_LABELS.get(it["reg_type"], it["reg_type"]))
-                if it["cold_chain"]:
-                    tags.append("Soğuk Zincir")
-                _add(sheet, [
-                    it["action_label"], it["company"], it["key"], it["name"],
-                    it["lot"], fmt_date_tr(it["expiry"]), it["days_left"], it["qty"],
-                    it["areas"], ", ".join(tags) or "Normal",
-                ])
-                sheet.cell(sheet.max_row, 3).number_format = "@"
-            _finish(sheet)
-
-        _fill_action_sheet(wb.create_sheet("İmha Listesi"), [x for x in data["items"] if x["action"] == "imha"])
-        _fill_action_sheet(wb.create_sheet("İade Listesi"), [x for x in data["items"] if x["action"] == "iade"])
-
-        buf = BytesIO()
-        wb.save(buf)
-        buf.seek(0)
+        wb = build_expiry_actions_workbook(data, days)
         return (
-            buf,
+            workbook_to_bytes(wb),
             f"imha_ve_iade_listesi_{sid}_{ts_tag}.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -1616,115 +1437,33 @@ class ReportService:
 
     def get_blind_comparison(self, sid: int, only_conflict: bool) -> dict:
         """Çift kör modda 1. ve 2. tur karşılaştırmasını döner."""
-        with self._conn() as conn:
-            repo = self._repo_cls(conn)
-            sess = self._require_session(repo, sid)
-            rows = _build_rows(repo, sess)
-            res_meta = {
-                key: {
-                    "note": r["note"] or "",
-                    "resolved_at": r["resolved_at"] or "",
-                    "resolved_by": r["resolved_by_name"] or "",
-                }
-                for key, r in repo.get_blind_resolutions_map(sid).items()
-            }
-            pass_users = repo.get_blind_pass_users(sid)
-
-        items = []
-        matched = conflicts = resolved = 0
-        for r in rows:
-            p1 = r.get("pass1_qty", _num(r["counted"]))
-            p2 = r.get("pass2_qty", 0)
-            b_st = r.get("blind_status") or ("eslesti" if p1 == p2 else "uyusmazlik")
-            if b_st == "onaylandi":
-                resolved += 1
-            elif b_st == "uyusmazlik":
-                conflicts += 1
-            else:
-                matched += 1
-
-            if only_conflict and b_st != "uyusmazlik":
-                continue
-            rm = res_meta.get(r["key"], {})
-            pu = pass_users.get(r["key"], {})
-            items.append({
-                "key": r["key"],
-                "name": r["name"],
-                "kind": r["kind"],
-                "reg_type": r["reg_type"],
-                "cold_chain": r["cold_chain"],
-                "stock": _num(r["stock"]) if r["stock"] is not None else None,
-                "pass1_qty": p1,
-                "pass2_qty": p2,
-                "pass_diff": _num(p1 - p2),
-                "pass1_users": pu.get(1, ""),
-                "pass2_users": pu.get(2, ""),
-                "resolved_qty": r.get("resolved_qty"),
-                "final_counted": _num(r["counted"]),
-                "blind_status": b_st,
-                "note": rm.get("note", ""),
-                "resolved_by": rm.get("resolved_by", ""),
-                "resolved_at": rm.get("resolved_at", ""),
-            })
-
-        items.sort(key=lambda x: (
-            0 if x["blind_status"] == "uyusmazlik" else (1 if x["blind_status"] == "onaylandi" else 2),
-            -abs(x["pass_diff"]),
-            x["key"],
-        ))
-        return {
-            "session": {
-                "id": sess["id"],
-                "name": sess["name"],
-                "status": sess["status"],
-                "blind_mode": bool(sess["blind_mode"]),
-            },
-            "summary": {"total": len(rows), "matched": matched, "conflicts": conflicts, "resolved": resolved},
-            "items": items,
-        }
+        return _get_blind_comparison_impl(
+            self,
+            sid,
+            only_conflict,
+            require_session_fn=self._require_session,
+            build_rows_fn=_build_rows,
+            num_fn=_num,
+        )
 
     def resolve_blind(self, sid: int, data: dict, user: dict) -> dict:
         """Çift kör tur uyuşmazlığı için hakem onayı kaydeder veya kaldırır."""
-        key = str(data.get("key") or "").strip()
-        if not key:
-            raise ValidationError("Ürün barkodu gerekli")
-
-        clear_flag = bool(data.get("clear"))
-        raw_qty = data.get("resolved_qty")
-        note = str(data.get("note") or "").strip()[:200]
-
-        with self._conn() as conn:
-            repo = self._repo_cls(conn)
-            sess = self._require_session(repo, sid)
-            if sess["status"] == "kapali" and user["role"] != "admin":
-                raise ForbiddenError("Kapalı oturumda hakem onayı yalnızca yönetici tarafından değiştirilebilir")
-
-            if clear_flag:
-                repo.delete_blind_resolution(sid, key)
-                self._audit_cls(conn).record(user["id"], "cift_kor_onay_kaldirildi", f"oturum={sid} {key}")
-                return {"cleared": True, "key": key}
-
-            if isinstance(raw_qty, bool) or raw_qty in (None, ""):
-                raise ValidationError("Onaylanan nihai adet girilmelidir")
-            try:
-                qty = int(raw_qty)
-            except (TypeError, ValueError):
-                raise ValidationError("Onaylanan adet tam sayı olmalıdır")
-            if qty < 0 or qty > 100_000:
-                raise ValidationError("Onaylanan adet 0-100000 arasında olmalıdır")
-
-            ts = now_str()
-            repo.upsert_blind_resolution(sid, key, qty, note or None, user["id"], ts)
-            self._audit_cls(conn).record(user["id"], "cift_kor_hakem_onayi", f"oturum={sid} {key} nihai={qty}")
-        return {"key": key, "resolved_qty": qty, "resolved_at": ts}
+        return _resolve_blind_conflict_impl(
+            self,
+            sid,
+            data,
+            user,
+            require_session_fn=self._require_session,
+        )
 
     def get_signatures(self, sid: int) -> dict:
         """Oturum tutanak imzalarını ve doğrulama hash'ini döner."""
         with self._conn() as conn:
             repo = self._repo_cls(conn)
             sess = self._require_session(repo, sid)
-            summary = _summarize(_build_rows(repo, sess))
-            curr_hash = _compute_session_hash(sess, summary)
+            rows = _build_rows(repo, sess)
+            summary = _summarize(rows)
+            curr_hash = _compute_session_hash(sess, summary, rows)
             sig_rows = repo.list_signatures(sid)
 
         signatures = {}
@@ -1767,8 +1506,9 @@ class ReportService:
             sess = self._require_session(repo, sid)
             if sess["status"] == "kapali":
                 raise ConflictError("Kapalı oturumda dijital imza eklenemez veya değiştirilemez")
-            summary = _summarize(_build_rows(repo, sess))
-            curr_hash = _compute_session_hash(sess, summary)
+            rows = _build_rows(repo, sess)
+            summary = _summarize(rows)
+            curr_hash = _compute_session_hash(sess, summary, rows)
             ts = now_str()
             repo.upsert_signature(
                 sid, role_key, signer_name, signer_title or None, sig_data, curr_hash, user_id, ts
@@ -1826,70 +1566,10 @@ class ReportService:
                 user_id, "miat_fefo_raporu_indirildi", f"oturum={sid}"
             )
 
-        wb = Workbook()
-        ws_b = wb.active
-        ws_b.title = "SKT Yaşlandırma"
-        _header(
-            ws_b,
-            ["Miat Dilimi", "Ürün Çeşidi", "LOT Grubu", "Toplam Adet", "Pay (%)", "Toplam Tutar (TL)"],
-            [20, 14, 14, 14, 12, 18],
-        )
-        for b in data["buckets"]:
-            _add(ws_b, [b["label"], b["product_count"], b["lot_count"], b["units"], b["pct"], b["value"]])
-        _finish(ws_b)
-
-        ws_m = wb.create_sheet("Aylık Miat Takvimi")
-        _header(
-            ws_m,
-            ["Ay", "Dönem", "Durum", "Ürün Çeşidi", "LOT Grubu", "Toplam Adet", "Toplam Tutar (TL)"],
-            [12, 18, 14, 14, 14, 14, 18],
-        )
-        for m in data["monthly"]:
-            _add(ws_m, [
-                m["month"],
-                m["label"],
-                "Geçmiş" if m["is_expired"] else "Gelecek",
-                m["product_count"],
-                m["lot_count"],
-                m["units"],
-                m["value"],
-            ])
-        _finish(ws_m)
-
-        ws_f = wb.create_sheet("FEFO Çoklu LOT")
-        _header(
-            ws_f,
-            [
-                "Barkod", "Ürün Adı", "Firma", "LOT Sayısı", "FEFO Sıra",
-                "LOT", "SKT", "Kalan Gün", "SKT Durumu", "Adet", "Tutar (TL)", "Raf / Bölge",
-            ],
-            [18, 40, 24, 12, 11, 16, 12, 11, 13, 10, 14, 20],
-        )
-        for p in data["fefo_products"]:
-            for lot in p["lots"]:
-                _add(ws_f, [
-                    p["key"],
-                    p["name"],
-                    p["company"],
-                    p["lot_count"],
-                    lot["fefo_order"],
-                    lot["lot"],
-                    fmt_date_tr(lot["expiry"]),
-                    lot["days_left"],
-                    lot["skt_status"],
-                    lot["qty"],
-                    lot["value"],
-                    lot["areas"],
-                ])
-                ws_f.cell(ws_f.max_row, 1).number_format = "@"
-        _finish(ws_f)
-
-        buf = BytesIO()
-        wb.save(buf)
-        buf.seek(0)
+        wb = build_expiry_analysis_workbook(data)
         ts_tag = now().strftime("%Y%m%d_%H%M")
         return (
-            buf,
+            workbook_to_bytes(wb),
             f"miat_takvimi_fefo_{sid}_{ts_tag}.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -1922,72 +1602,10 @@ class ReportService:
                 user_id, "operasyon_raporu_indirildi", f"oturum={sid}"
             )
 
-        wb = Workbook()
-        ws_u = wb.active
-        ws_u.title = "Sayımcı Performansı"
-        _header(
-            ws_u,
-            [
-                "Kullanıcı Adı", "Ad Soyad", "Rol", "Okutma", "Toplam Adet", "Farklı Ürün",
-                "İptal Okutma", "İptal Oranı (%)", "Süre (dk)", "Hız (ad/dk)",
-                "Raflar / Bölgeler", "İlk Okutma", "Son Okutma",
-            ],
-            [16, 24, 12, 10, 12, 12, 12, 14, 11, 12, 26, 20, 20],
-        )
-        for u in data["users"]:
-            _add(ws_u, [
-                u["username"],
-                u["full_name"],
-                u["role_label"],
-                u["scans"],
-                u["units"],
-                u["distinct_products"],
-                u["deleted_scans"],
-                u["cancel_rate_pct"],
-                u["active_minutes"],
-                u["rate_per_min"],
-                u["areas"],
-                fmt_date_tr(u["first_scan"]),
-                fmt_date_tr(u["last_scan"]),
-            ])
-        _finish(ws_u)
-
-        ws_h = wb.create_sheet("Saatlik Yoğunluk")
-        _header(
-            ws_h,
-            ["Saat Dilimi", "Okutma Sayısı", "Toplam Adet", "Aktif Sayımcı"],
-            [20, 16, 16, 16],
-        )
-        for h in data["hourly"]:
-            _add(ws_h, [h["label"], h["scans"], h["units"], h["active_users"]])
-        _finish(ws_h)
-
-        ws_g = wb.create_sheet("Eksik Katalog")
-        _header(
-            ws_g,
-            ["Barkod", "Ürün Adı", "Tür", "Sayılan Adet", "Okutma", "Katalogda Var mı", "Eksik Alanlar", "Raflar"],
-            [18, 40, 10, 13, 10, 16, 28, 22],
-        )
-        for g in data["catalog_gaps"]:
-            _add(ws_g, [
-                g["key"],
-                g["name"],
-                "İlaç" if g["kind"] == "ilac" else "Ürün",
-                g["counted"],
-                g["scans"],
-                "Evet" if g["in_catalog"] else "Hayır",
-                ", ".join(g["missing_fields"]),
-                g["areas"],
-            ])
-            ws_g.cell(ws_g.max_row, 1).number_format = "@"
-        _finish(ws_g)
-
-        buf = BytesIO()
-        wb.save(buf)
-        buf.seek(0)
+        wb = build_operations_workbook(data)
         ts_tag = now().strftime("%Y%m%d_%H%M")
         return (
-            buf,
+            workbook_to_bytes(wb),
             f"operasyon_veri_kalitesi_{sid}_{ts_tag}.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )

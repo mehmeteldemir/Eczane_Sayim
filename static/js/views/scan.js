@@ -54,6 +54,10 @@ export async function render(container, ctx) {
 
   let selectedPhId = "";
   let sid = null;
+  let disposed = false;
+  let cameraStarting = false;
+  let itemsFetchSeq = 0;
+  let recountFetchSeq = 0;
   if (ctx.activeSessionId) {
     const matched = sessions.find((s) => s.id === ctx.activeSessionId);
     if (matched) {
@@ -104,7 +108,6 @@ export async function render(container, ctx) {
           </div>
         </div>
         <div class="field" style="flex:0 0 auto;">
-          <label>&nbsp;</label>
           <button id="undo-btn" type="button" class="btn btn-outline">${icons.undo} Son Okumayı Geri Al</button>
         </div>
       </div>
@@ -161,7 +164,7 @@ export async function render(container, ctx) {
             <input id="scan-raw" class="scan-input" type="text" placeholder="Barkodu okutun veya yazıp Enter'a basın..." autofocus>
           </div>
           <div>
-            <label style="display:block;font-size:12.5px;font-weight:600;color:var(--text-muted);margin-bottom:5px;">Adet (İlaç dışı)</label>
+            <label for="scan-qty" style="display:block;font-size:12.5px;font-weight:600;color:var(--text-muted);margin-bottom:5px;">Adet (İlaç dışı)</label>
             <div class="qty-box">
               <button type="button" id="qty-minus" aria-label="Azalt">−</button>
               <input id="scan-qty" type="number" step="1" inputmode="numeric" min="1" max="${esc(ctx.config.max_qty_per_scan || 999)}" value="1">
@@ -179,14 +182,14 @@ export async function render(container, ctx) {
         </div>
       </form>
 
-      <div id="scan-feedback" class="scan-feedback hidden" style="margin-top:14px;"></div>
+      <div id="scan-feedback" class="scan-feedback hidden" role="status" aria-live="polite" style="margin-top:14px;"></div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <h3 class="card-title">Son Okutmalarım <span id="items-total-badge" class="badge badge-neutral num">0</span></h3>
         <div class="form-row" style="gap:8px;align-items:center;">
-          <input id="items-search" type="search" placeholder="Barkod, ürün adı veya seri ara..." style="width:240px;">
+          <input id="items-search" type="search" aria-label="Okutma kayıtlarında ara" placeholder="Barkod, ürün adı veya seri ara..." style="width:240px;">
           <button id="items-export-excel" type="button" class="btn btn-sm btn-outline">${icons.download} Excel'e Aktar</button>
           <button id="items-refresh" type="button" class="btn btn-sm btn-outline">${icons.refresh} Yenile</button>
         </div>
@@ -435,13 +438,16 @@ export async function render(container, ctx) {
   }
 
   async function refreshRecountBadge() {
-    if (!sid) {
+    const reqSid = sid;
+    const seq = ++recountFetchSeq;
+    if (!reqSid) {
       recountBanner.classList.add("hidden");
       recountPendingBadge.classList.add("hidden");
       return;
     }
     try {
-      const data = await apiFetch(`/api/sessions/${sid}/recount-tasks`);
+      const data = await apiFetch(`/api/sessions/${reqSid}/recount-tasks`);
+      if (disposed || seq !== recountFetchSeq || reqSid !== sid) return;
       const pending = data.summary?.pending || 0;
       if (pending > 0) {
         recountPendingBadge.textContent = String(pending);
@@ -453,6 +459,7 @@ export async function render(container, ctx) {
         recountBanner.classList.add("hidden");
       }
     } catch {
+      if (disposed || seq !== recountFetchSeq || reqSid !== sid) return;
       recountBanner.classList.add("hidden");
       recountPendingBadge.classList.add("hidden");
     }
@@ -460,7 +467,9 @@ export async function render(container, ctx) {
 
   let items = [];
   async function loadItems() {
-    if (!sid) {
+    const reqSid = sid;
+    const seq = ++itemsFetchSeq;
+    if (!reqSid) {
       items = [];
       totalBadge.textContent = "0";
       itemsWrap.innerHTML = `<div class="empty-state">Okutma kayıtlarını görmek için yukarıdan önce bir eczane seçin.</div>`;
@@ -470,11 +479,13 @@ export async function render(container, ctx) {
     refreshRecountBadge();
     const q = encodeURIComponent(searchInput.value.trim());
     try {
-      const data = await apiFetch(`/api/sessions/${sid}/items?limit=25&mine=1&q=${q}`);
+      const data = await apiFetch(`/api/sessions/${reqSid}/items?limit=25&mine=1&q=${q}`);
+      if (disposed || seq !== itemsFetchSeq || reqSid !== sid) return;
       items = data.items || [];
       totalBadge.textContent = data.total ?? items.length;
       renderItems();
     } catch (e) {
+      if (disposed || seq !== itemsFetchSeq || reqSid !== sid) return;
       itemsWrap.innerHTML = `<div class="alert alert-error">${esc(e.message)}</div>`;
     }
   }
@@ -676,6 +687,7 @@ export async function render(container, ctx) {
       focusScanner();
       return;
     }
+    const reqSid = sid;
     const sess = currentSess();
     const hasZones = Boolean(sess?.zones?.length);
     const area = (hasZones ? zoneSelect.value : areaInput.value).trim();
@@ -689,10 +701,11 @@ export async function render(container, ctx) {
     focusScanner();
 
     try {
-      const res = await apiFetch(`/api/sessions/${sid}/scan`, {
+      const res = await apiFetch(`/api/sessions/${reqSid}/scan`, {
         method: "POST",
         body: { raw, qty, area, count_pass, client_uuid },
       });
+      if (disposed || reqSid !== sid) return;
       playSound(res.sound || (res.ok ? "ok" : "error"));
       showFeedback(res);
       if (res.ok) {
@@ -707,8 +720,16 @@ export async function render(container, ctx) {
         await loadItems();
       }
     } catch (err) {
+      if (disposed || reqSid !== sid) return;
       if (err.isNetworkError) {
-        offlineQueue.add(sid, { client_uuid, raw, qty, area, scanned_at: localTs() });
+        const queuedCount = offlineQueue.add(reqSid, { client_uuid, raw, qty, area, count_pass, scanned_at: localTs() });
+        if (queuedCount === null) {
+          playSound("error");
+          const fullMsg = "Çevrimdışı kuyruk dolu — lütfen bağlantıyı kontrol edip senkronize edin";
+          showFeedback({ ok: false, message: fullMsg });
+          toast(fullMsg, "error");
+          return;
+        }
         updateOfflineBanner();
         playSound("warn");
         showFeedback({
@@ -741,10 +762,47 @@ export async function render(container, ctx) {
         method: "POST",
         body: { items: batch },
       });
-      const doneUuids = (res.results || []).map((r) => r.client_uuid).filter(Boolean);
-      offlineQueue.removeMany(sid, doneUuids);
+      const results = res.results || [];
+      const savedUuids = results.filter((r) => r.ok === true).map((r) => r.client_uuid).filter(Boolean);
+      const failedItems = results.filter((r) => r.ok !== true);
+      offlineQueue.removeMany(sid, savedUuids);
       updateOfflineBanner();
       toast(`Senkronizasyon: ${res.saved} kaydedildi, ${res.failed} başarısız`, res.failed ? "warn" : "ok");
+      if (failedItems.length) {
+        const failedUuids = failedItems.map((r) => r.client_uuid).filter(Boolean);
+        openModal({
+          title: `Gönderilemeyen Çevrimdışı Okutmalar (${failedItems.length})`,
+          body: `
+            <p class="soft" style="margin:0 0 8px;">Aşağıdaki okutmalar sunucu tarafından reddedildiği için kuyrukta bırakıldı:</p>
+            <div style="max-height:240px;overflow-y:auto;">
+              <table class="table">
+                <thead><tr><th>Barkod</th><th>Neden</th></tr></thead>
+                <tbody>
+                  ${failedItems.slice(0, 50).map((f) => `
+                    <tr>
+                      <td class="mono">${esc(f.raw || f.key || "-")}</td>
+                      <td>${esc(f.message || f.error || "Reddedildi")}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          `,
+          actions: [
+            { label: "Kuyrukta Bırak", className: "btn-ghost", onClick: (_, close) => close() },
+            {
+              label: "Başarısızları Kuyruktan Temizle",
+              className: "btn-danger",
+              onClick: (_, close) => {
+                offlineQueue.removeMany(sid, failedUuids);
+                updateOfflineBanner();
+                close();
+                toast(`${failedUuids.length} hatalı kayıt kuyruktan temizlendi`, "info");
+              },
+            },
+          ],
+        });
+      }
       await loadItems();
     } catch (e) {
       toast(e.message, "error");
@@ -1156,10 +1214,14 @@ export async function render(container, ctx) {
             const expiry = root.querySelector("#man-expiry").value.trim();
             const lot = root.querySelector("#man-lot").value.trim();
 
+            const count_pass = sess?.blind_mode
+              ? Number(container.querySelector("#scan-pass-select")?.value || myAssignment()?.count_pass || 1)
+              : 1;
+
             try {
               const res = await apiFetch(`/api/sessions/${sid}/manual-add`, {
                 method: "POST",
-                body: { key, qty: qtyVal, expiry, lot, serial, area: activeArea },
+                body: { key, qty: qtyVal, expiry, lot, serial, area: activeArea, count_pass },
               });
               playSound(res.sound || (res.ok ? "warn" : "error"));
               showFeedback(res);
@@ -1186,7 +1248,10 @@ export async function render(container, ctx) {
           },
         },
       ],
-      onClose: () => focusScanner(),
+      onClose: () => {
+        clearTimeout(searchTimerMan);
+        focusScanner();
+      },
       onMount: (root) => {
         const sIn = root.querySelector("#man-search");
         const resBox = root.querySelector("#man-results");
@@ -1211,6 +1276,7 @@ export async function render(container, ctx) {
           }
           try {
             const d = await apiFetch(`/api/sessions/${sid}/catalog-search?q=${encodeURIComponent(term)}`);
+            if (!resBox.isConnected) return;
             const found = d.items || [];
             if (!found.length) {
               resBox.innerHTML = `<div class="soft" style="padding:8px 4px;font-size:12.5px;">Eşleşen katalog ürünü bulunamadı; barkodu doğrudan aşağıya yazabilirsiniz.</div>`;
@@ -1221,11 +1287,13 @@ export async function render(container, ctx) {
                 <table>
                   <tbody>
                     ${found.map((p) => `
-                      <tr class="man-pick-row" data-key="${esc(p.key)}" data-name="${esc(p.name)}" style="cursor:pointer;">
+                      <tr class="man-pick-row">
                         <td>
-                          <strong>${esc(p.name || "İsimsiz")}</strong>
-                          ${p.company ? `<span class="soft" style="font-size:11.5px;"> · ${esc(p.company)}</span>` : ""}
-                          <div class="mono soft" style="font-size:11.5px;">${esc(p.key)}</div>
+                          <button type="button" class="man-pick-btn" data-key="${esc(p.key)}" data-name="${esc(p.name)}">
+                            <strong>${esc(p.name || "İsimsiz")}</strong>
+                            ${p.company ? `<span class="soft" style="font-size:11.5px;"> · ${esc(p.company)}</span>` : ""}
+                            <div class="mono soft" style="font-size:11.5px;">${esc(p.key)}</div>
+                          </button>
                         </td>
                         <td class="td-right">${p.kind === "ilac" ? `<span class="badge badge-primary">İlaç</span>` : `<span class="badge badge-neutral">Ürün</span>`}</td>
                       </tr>
@@ -1234,10 +1302,10 @@ export async function render(container, ctx) {
                 </table>
               </div>
             `;
-            resBox.querySelectorAll(".man-pick-row").forEach((tr) => {
-              tr.onclick = () => {
-                keyIn.value = tr.dataset.key;
-                nameRo.value = tr.dataset.name;
+            resBox.querySelectorAll(".man-pick-btn").forEach((btn) => {
+              btn.onclick = () => {
+                keyIn.value = btn.dataset.key;
+                nameRo.value = btn.dataset.name;
                 resBox.innerHTML = "";
                 qtyIn.focus();
                 qtyIn.select();
@@ -1462,14 +1530,16 @@ export async function render(container, ctx) {
       toast("Önce eczane seçmelisiniz", "error");
       return;
     }
+    if (cameraStarting) return;
     if (activeCamera) {
       stopCamera();
       return;
     }
+    cameraStarting = true;
     cameraPanel.classList.remove("hidden");
     cameraStatus.textContent = "Kamera izni isteniyor...";
     try {
-      activeCamera = await createCameraScanner({
+      const cam = await createCameraScanner({
         videoEl: cameraVideo,
         continuous: cameraContinuous.checked,
         onStatus: (msg) => {
@@ -1490,13 +1560,20 @@ export async function render(container, ctx) {
           }
         },
       });
+      if (disposed) {
+        cam.stop();
+        return;
+      }
+      activeCamera = cam;
       cameraBtn.innerHTML = `${icons.camera} Kamerayı Kapat`;
       if (activeCamera.torchSupported) {
         cameraTorchBtn.classList.remove("hidden");
       }
     } catch (err) {
       stopCamera();
-      toast(err.message || "Kamera açılamadı", "error");
+      if (!disposed) toast(err.message || "Kamera açılamadı", "error");
+    } finally {
+      cameraStarting = false;
     }
   };
 
@@ -1529,9 +1606,11 @@ export async function render(container, ctx) {
   document.addEventListener("keydown", onKeyDown);
 
   await loadItems();
-  focusScanner();
+  if (!disposed) focusScanner();
 
   return () => {
+    disposed = true;
+    clearTimeout(searchTimer);
     stopCamera();
     window.removeEventListener("pagehide", stopCamera);
     document.removeEventListener("keydown", onKeyDown);

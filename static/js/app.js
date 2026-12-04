@@ -1,16 +1,16 @@
-import { apiFetch, getToken, setToken, setUnauthorizedHandler } from "./api.js";
-import { esc, getTheme, icons, isMuted, openModal, setMuted, toast, toggleTheme } from "./ui.js";
-import * as viewDashboard from "./views/dashboard.js?v=23";
-import * as viewPharmacies from "./views/pharmacies.js?v=23";
-import * as viewScan from "./views/scan.js?v=24";
-import * as viewSessions from "./views/sessions.js?v=23";
-import * as viewLive from "./views/live.js?v=23";
-import * as viewStock from "./views/stock.js?v=23";
-import * as viewReport from "./views/report.js?v=24";
-import * as viewIts from "./views/its.js?v=23";
-import * as viewProducts from "./views/products.js?v=23";
-import * as viewUsers from "./views/users.js?v=23";
-import * as viewSystem from "./views/system.js?v=23";
+import { apiFetch, markAuthenticated, setToken, setUnauthorizedHandler } from "./api.js";
+import { closeModal, esc, getTheme, icons, isMuted, openModal, setMuted, toast, toggleTheme } from "./ui.js";
+import * as viewDashboard from "./views/dashboard.js";
+import * as viewPharmacies from "./views/pharmacies.js";
+import * as viewScan from "./views/scan.js";
+import * as viewSessions from "./views/sessions.js";
+import * as viewLive from "./views/live.js";
+import * as viewStock from "./views/stock.js";
+import * as viewReport from "./views/report.js";
+import * as viewIts from "./views/its.js";
+import * as viewProducts from "./views/products.js";
+import * as viewUsers from "./views/users.js";
+import * as viewSystem from "./views/system.js";
 
 const NAV_GROUPS = [
   { id: "overview", label: "Genel Bakış" },
@@ -290,6 +290,8 @@ function showScreen(which) {
 function toggleDrawer(open) {
   sidebar.classList.toggle("open", open);
   sidebarBackdrop.classList.toggle("hidden", !open);
+  const menuBtn = document.getElementById("menu-toggle");
+  if (menuBtn) menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
 }
 
 function renderMobileQrButton() {
@@ -314,17 +316,20 @@ function openMobileQrModal() {
         : "";
       const lanWarn = data.lan_available
         ? ""
-        : `<div class="alert warn">Yerel ağ (Wi-Fi/Ethernet) IP adresi bulunamadı; yalnızca yerel adres gösteriliyor.</div>`;
+        : `<div class="alert alert-warn">Yerel ağ (Wi-Fi/Ethernet) IP adresi bulunamadı; yalnızca yerel adres gösteriliyor.</div>`;
       const httpsNote = data.https_enabled
         ? `<li><strong>Güvenli değil uyarısını kalıcı kaldırmak için:</strong> Telefonda aşağıdaki <em>Sertifikayı İndir</em> bağlantısına dokunup CA sertifikası olarak yükleyin (Android: <em>Ayarlar → Güvenlik → Sertifika yükle → CA sertifikası</em>; iPhone: <em>Ayarlar → Profil İndirildi → Yükle</em> ve ardından <em>Hakkında → Sertifika Güven Ayarları</em>).</li>`
         : "";
       const certBtn = data.ca_cert_url
         ? `<a class="btn btn-sm btn-outline" href="/sertifika.crt" download="sayim_ca.crt">Güvenli Sertifikayı İndir (sayim_ca.crt)</a>`
         : "";
+      const qrImg = typeof data.qr_data_uri === "string" && data.qr_data_uri.startsWith("data:image/")
+        ? `<img src="${esc(data.qr_data_uri)}" alt="Mobil bağlantı QR kodu" width="220" height="220">`
+        : `<div class="soft" style="padding:18px;font-size:12.5px;">QR görseli oluşturulamadı</div>`;
       box.innerHTML = `
         ${lanWarn}
         <div class="mobile-qr-frame">
-          <img src="${esc(data.qr_data_uri)}" alt="Mobil bağlantı QR kodu" width="220" height="220">
+          ${qrImg}
         </div>
         <div class="mobile-qr-url">${esc(activeUrl)}</div>
         ${ipButtons}
@@ -339,7 +344,7 @@ function openMobileQrModal() {
         btn.onclick = () => loadQr(box, btn.dataset.qrIp);
       });
     } catch (err) {
-      box.innerHTML = `<div class="alert err">${esc(err.message || "QR kod oluşturulamadı")}</div>`;
+      box.innerHTML = `<div class="alert alert-error">${esc(err.message || "QR kod oluşturulamadı")}</div>`;
     }
   };
 
@@ -467,6 +472,7 @@ function renderNav() {
 }
 
 async function navigate(viewId, { updateHash = true } = {}) {
+  closeModal();
   runCleanup();
   const mySeq = ++navSeq;
   const allowed = allowedNav();
@@ -532,6 +538,7 @@ async function navigate(viewId, { updateHash = true } = {}) {
 }
 
 async function enterApp(user) {
+  markAuthenticated(true);
   state.user = user;
   if (user.must_change_password) {
     document.getElementById("force-pw-error").classList.add("hidden");
@@ -571,8 +578,10 @@ async function enterApp(user) {
 
 function logoutToLogin() {
   navSeq++;
+  closeModal();
   runCleanup();
   toggleDrawer(false);
+  markAuthenticated(false);
   if (typeof viewIts.clearItsRuntimeSecrets === "function") {
     viewIts.clearItsRuntimeSecrets();
   }
@@ -675,8 +684,9 @@ document.getElementById("login-form").onsubmit = async (e) => {
       } else {
         localStorage.removeItem(REMEMBER_USER_KEY);
       }
+      localStorage.removeItem("sayim_token");
     } catch { /* ignore */ }
-    setToken(res.token);
+    markAuthenticated(true);
     await enterApp(res.user);
   } catch (err) {
     errBox.textContent = err.message;
@@ -778,6 +788,10 @@ window.addEventListener("online", () => syncNetworkStatus(true));
 window.addEventListener("offline", () => syncNetworkStatus(true));
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && sidebar.classList.contains("open")) {
+    toggleDrawer(false);
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
     e.preventDefault();
     openCommandPalette();
@@ -816,14 +830,10 @@ if (desktopMediaQuery.addEventListener) {
 
 (async function boot() {
   syncLoginHelpers();
-  if (!getToken()) {
-    showScreen("login");
-    return;
-  }
   try {
     const me = await apiFetch("/api/me", { skipAuthRedirect: true });
     await enterApp(me.user);
   } catch {
-    logoutToLogin();
+    showScreen("login");
   }
 })();

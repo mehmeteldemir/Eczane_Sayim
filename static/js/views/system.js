@@ -293,8 +293,8 @@ export async function render(container, ctx) {
       <div class="card-head">
         <h3 class="card-title">İşlem Kayıtları (Audit Log)</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <input id="audit-q" type="search" value="${esc(auditQuery)}" placeholder="Kullanıcı, işlem veya detay ara..." style="width:240px;">
-          <select id="audit-limit" style="width:120px;">
+          <input id="audit-q" type="search" aria-label="İşlem kayıtlarında ara" value="${esc(auditQuery)}" placeholder="Kullanıcı, işlem veya detay ara..." style="width:240px;">
+          <select id="audit-limit" aria-label="Kayıt sayısı limiti" style="width:120px;">
             <option value="100" ${auditLimit === 100 ? "selected" : ""}>Son 100</option>
             <option value="250" ${auditLimit === 250 ? "selected" : ""}>Son 250</option>
             <option value="500" ${auditLimit === 500 ? "selected" : ""}>Son 500</option>
@@ -316,10 +316,10 @@ export async function render(container, ctx) {
   function draw() {
     container.innerHTML = `
       <div class="card">
-        <div class="tabs">
-          <button type="button" class="tab ${tab === "settings" ? "active" : ""}" data-tab="settings">Ayarlar</button>
-          <button type="button" class="tab ${tab === "backups" ? "active" : ""}" data-tab="backups">Yedekleme &amp; Geri Yükleme (${backups.length})</button>
-          <button type="button" class="tab ${tab === "audit" ? "active" : ""}" data-tab="audit">İşlem Kayıtları</button>
+        <div class="tabs" role="tablist" aria-label="Sistem ayarları sekmeleri">
+          <button type="button" role="tab" aria-selected="${tab === "settings" ? "true" : "false"}" class="tab ${tab === "settings" ? "active" : ""}" data-tab="settings">Ayarlar</button>
+          <button type="button" role="tab" aria-selected="${tab === "backups" ? "true" : "false"}" class="tab ${tab === "backups" ? "active" : ""}" data-tab="backups">Yedekleme &amp; Geri Yükleme (${backups.length})</button>
+          <button type="button" role="tab" aria-selected="${tab === "audit" ? "true" : "false"}" class="tab ${tab === "audit" ? "active" : ""}" data-tab="audit">İşlem Kayıtları</button>
         </div>
         ${tab === "settings" ? renderSettingsTab() : tab === "backups" ? renderBackupsTab() : renderAuditTab()}
       </div>

@@ -1,5 +1,5 @@
 import { apiFetch } from "../api.js";
-import { esc, fmtDate, fmtNum, icons, openModal, toast } from "../ui.js";
+import { copyText, csvCell, downloadBlob, esc, fmtDate, fmtNum, icons, makeUuid, openModal, toast } from "../ui.js";
 
 const ITS_SESSION_CFG_KEY = "sayim_its_session_cfg";
 
@@ -271,8 +271,7 @@ function generateSampleCode() {
 }
 
 function makeUid() {
-  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
-  return `its-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  return makeUuid("its");
 }
 
 export async function render(container, ctx) {
@@ -562,15 +561,7 @@ export async function render(container, ctx) {
   }
 
   function downloadText(content, filename, mimeType) {
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(new Blob([content], { type: mimeType }), filename);
   }
 
   function openLoadSessionModal() {
@@ -1301,13 +1292,13 @@ export async function render(container, ctx) {
     }
     const header = ["GTIN", "SeriNo", "UrunAdi", "SKT", "LOT", "Raf", "Karekod"];
     const rows = list.map((r) => [
-      `="${r.gtin}"`,
-      `="${r.sn}"`,
-      `"${String(r.name || "").replace(/"/g, '""')}"`,
-      r.xd || "",
-      r.bn || "",
-      `"${String(r.area || "").replace(/"/g, '""')}"`,
-      `"${String(r.raw || "").replace(/"/g, '""')}"`,
+      csvCell(r.gtin),
+      csvCell(r.sn),
+      csvCell(r.name),
+      csvCell(r.xd),
+      csvCell(r.bn),
+      csvCell(r.area),
+      csvCell(r.raw),
     ]);
     const csv = "\uFEFF" + [header.join(";"), ...rows.map((x) => x.join(";"))].join("\r\n");
     downloadText(csv, `its_mutabakat_${label}_${st.reconcileSessionId}.csv`, "text/csv;charset=utf-8;");
@@ -1379,10 +1370,10 @@ export async function render(container, ctx) {
             </div>
           </div>
 
-          <div class="tabs" style="margin-bottom:4px;">
-            <button type="button" class="tab rec-tab ${activeTab === "only_counted" ? "active" : ""}" data-tab="only_counted">Rafta Var – İTS'de Yok (${fmtNum(sum.only_counted_count)})</button>
-            <button type="button" class="tab rec-tab ${activeTab === "only_its" ? "active" : ""}" data-tab="only_its">İTS'de Var – Rafta Yok (${fmtNum(sum.only_its_count)})</button>
-            <button type="button" class="tab rec-tab ${activeTab === "matched" ? "active" : ""}" data-tab="matched">Eşleşenler (${fmtNum(sum.matched_count)})</button>
+          <div class="tabs" role="tablist" aria-label="İTS mutabakat sekmeleri" style="margin-bottom:4px;">
+            <button type="button" role="tab" aria-selected="${activeTab === "only_counted" ? "true" : "false"}" class="tab rec-tab ${activeTab === "only_counted" ? "active" : ""}" data-tab="only_counted">Rafta Var – İTS'de Yok (${fmtNum(sum.only_counted_count)})</button>
+            <button type="button" role="tab" aria-selected="${activeTab === "only_its" ? "true" : "false"}" class="tab rec-tab ${activeTab === "only_its" ? "active" : ""}" data-tab="only_its">İTS'de Var – Rafta Yok (${fmtNum(sum.only_its_count)})</button>
+            <button type="button" role="tab" aria-selected="${activeTab === "matched" ? "true" : "false"}" class="tab rec-tab ${activeTab === "matched" ? "active" : ""}" data-tab="matched">Eşleşenler (${fmtNum(sum.matched_count)})</button>
           </div>
 
           ${activeTab === "only_counted" ? `
@@ -1594,13 +1585,13 @@ export async function render(container, ctx) {
     }
     const header = ["GTIN", "Ürün Adı", "Seri No", "SKT", "Parti No", "ITS Kodu", "ITS Mesaji"];
     const rows = st.items.map((i) => [
-      `="${i.gtin}"`,
-      `"${String(i.name || "").replace(/"/g, '""')}"`,
-      `="${i.sn}"`,
-      i.xd,
-      i.bn,
-      i.itsCode || "",
-      `"${String(i.itsMessage || "").replace(/"/g, '""')}"`,
+      csvCell(i.gtin),
+      csvCell(i.name),
+      csvCell(i.sn),
+      csvCell(i.xd),
+      csvCell(i.bn),
+      csvCell(i.itsCode),
+      csvCell(i.itsMessage),
     ]);
     const csv = "\uFEFF" + [header.join(";"), ...rows.map((r) => r.join(";"))].join("\r\n");
     downloadText(csv, `its_${st.activeModuleId}_${new Date().toISOString().slice(0, 10)}.csv`, "text/csv;charset=utf-8;");
@@ -1678,9 +1669,7 @@ export async function render(container, ctx) {
     inspContent.classList.toggle("hidden", !st.inspectorOpen);
   };
   const copyTxt = (txt, msg) => {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(txt).then(() => toast(msg, "ok")).catch(() => toast("Kopyalanamadı", "error"));
-    }
+    copyText(txt).then(() => toast(msg, "ok")).catch(() => toast("Kopyalanamadı", "error"));
   };
   container.querySelector("#its-copy-req").onclick = () => copyTxt(reqPre.textContent, "İstek JSON kopyalandı");
   container.querySelector("#its-copy-res").onclick = () => copyTxt(resPre.textContent, "Yanıt JSON kopyalandı");

@@ -7,6 +7,7 @@ import re
 import socket
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 
 import qrcode
@@ -33,9 +34,17 @@ from services.errors import (
 logger = logging.getLogger("sayim")
 BACKUP_NAME_RE = re.compile(r"^sayim_\d{8}_\d{6}(?:_\d{1,3})?\.db$")
 
-_scheduler_started = False
 _scheduler_lock = threading.Lock()
-_scheduler_stop_event = threading.Event()
+_scheduler_thread: threading.Thread | None = None
+_scheduler_stop_event: threading.Event | None = None
+
+_lan_ips_lock = threading.Lock()
+_lan_ips_cache: tuple[float, list[str]] | None = None
+_LAN_IPS_TTL_SEC = 60.0
+
+_drive_dirs_lock = threading.Lock()
+_drive_dirs_cache: tuple[float, list[dict]] | None = None
+_DRIVE_DIRS_TTL_SEC = 120.0
 
 
 def build_qr_svg_data_uri(payload: str) -> str:
@@ -60,8 +69,15 @@ def build_qr_svg_data_uri(payload: str) -> str:
     return f"data:image/svg+xml;base64,{encoded}"
 
 
-def get_lan_ips() -> list[str]:
-    """Yerel ağ (LAN) IPv4 adreslerini tespit eder."""
+def get_lan_ips(*, use_cache: bool = True) -> list[str]:
+    """Yerel ağ (LAN) IPv4 adreslerini tespit eder (isteğe bağlı 60 sn önbellekli)."""
+    global _lan_ips_cache
+    now_mono = time.monotonic()
+    if use_cache:
+        with _lan_ips_lock:
+            if _lan_ips_cache is not None and (now_mono - _lan_ips_cache[0]) < _LAN_IPS_TTL_SEC:
+                return list(_lan_ips_cache[1])
+
     ips = []
     for target in (("8.8.8.8", 80), ("10.255.255.255", 1)):
         try:
@@ -81,7 +97,21 @@ def get_lan_ips() -> list[str]:
                 ips.append(ip)
     except OSError:
         pass
+    with _lan_ips_lock:
+        _lan_ips_cache = (time.monotonic(), list(ips))
     return ips
+
+
+def _cached_drive_dirs() -> list[dict]:
+    global _drive_dirs_cache
+    now_mono = time.monotonic()
+    with _drive_dirs_lock:
+        if _drive_dirs_cache is not None and (now_mono - _drive_dirs_cache[0]) < _DRIVE_DIRS_TTL_SEC:
+            return list(_drive_dirs_cache[1])
+    dirs = db.detect_google_drive_dirs()
+    with _drive_dirs_lock:
+        _drive_dirs_cache = (time.monotonic(), list(dirs))
+    return dirs
 
 
 def next_scheduled_backup_at(now_dt: datetime | None = None) -> str | None:
@@ -90,6 +120,11 @@ def next_scheduled_backup_at(now_dt: datetime | None = None) -> str | None:
     ref_now = now_dt or datetime.now()
     if mode in ("even_hours", "odd_hours"):
         parity = 0 if mode == "even_hours" else 1
+        if ref_now.hour % 2 == parity:
+            slot_start = ref_now.replace(minute=0, second=0, microsecond=0)
+            slot_end = slot_start + timedelta(hours=1)
+            if not _has_backup_in_slot(db.list_backups(), slot_start, slot_end):
+                return ref_now.strftime(FMT)
         candidate = ref_now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
         while candidate.hour % 2 != parity:
             candidate += timedelta(hours=1)
@@ -168,38 +203,47 @@ def run_scheduled_backup_if_due(now_dt: datetime | None = None) -> dict | None:
 
 def start_backup_scheduler() -> None:
     """Arka planda periyodik yedekleme iş parçacığını bir kez başlatır."""
-    global _scheduler_started
+    global _scheduler_thread, _scheduler_stop_event
     with _scheduler_lock:
-        if _scheduler_started:
+        if _scheduler_thread is not None and _scheduler_thread.is_alive():
             return
-        _scheduler_started = True
-        _scheduler_stop_event.clear()
+        stop_evt = threading.Event()
+        _scheduler_stop_event = stop_evt
 
-    def _loop():
-        while not _scheduler_stop_event.wait(timeout=30.0):
-            if maintenance.is_active():
-                continue
-            try:
-                result = run_scheduled_backup_if_due()
-                if result:
-                    logger.info(
-                        "Zamanlanmış yedek alındı: %s (bütünlük=%s)",
-                        result["filename"],
-                        result["integrity_ok"],
-                    )
-            except Exception:
-                logger.exception("Zamanlanmış yedekleme başarısız")
+        def _loop():
+            while not stop_evt.wait(timeout=30.0):
+                if not maintenance.try_enter_request():
+                    continue
+                try:
+                    result = run_scheduled_backup_if_due()
+                    if result:
+                        logger.info(
+                            "Zamanlanmış yedek alındı: %s (bütünlük=%s)",
+                            result["filename"],
+                            result["integrity_ok"],
+                        )
+                except Exception:
+                    logger.exception("Zamanlanmış yedekleme başarısız")
+                finally:
+                    maintenance.exit_request()
 
-    t = threading.Thread(target=_loop, name="sayim-auto-backup", daemon=True)
-    t.start()
+        t = threading.Thread(target=_loop, name="sayim-auto-backup", daemon=True)
+        _scheduler_thread = t
+        t.start()
 
 
 def stop_backup_scheduler() -> None:
-    """Arka plandaki zamanlanmış yedekleme iş parçacığını durdurur."""
-    global _scheduler_started
+    """Arka plandaki zamanlanmış yedekleme iş parçacığını durdurur ve sonlanmasını bekler."""
+    global _scheduler_thread, _scheduler_stop_event
     with _scheduler_lock:
-        _scheduler_stop_event.set()
-        _scheduler_started = False
+        stop_evt = _scheduler_stop_event
+        thread = _scheduler_thread
+        _scheduler_stop_event = None
+        _scheduler_thread = None
+    if stop_evt is not None:
+        stop_evt.set()
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2.0)
 
 
 class SystemService:
@@ -275,11 +319,12 @@ class SystemService:
         }
 
     def resolve_ca_cert_path(self) -> str:
-        """İstemcilere dağıtılacak genel kök CA sertifikasını hazırlar ve yolunu döner."""
-        certs.ensure_self_signed_cert(config.SSL_CERT_FILE, config.SSL_KEY_FILE, get_lan_ips())
+        """İstemcilere dağıtılacak genel kök CA sertifikasını salt-okunur olarak döner."""
+        if not config.HTTPS_ENABLED:
+            raise NotFoundError("HTTPS etkin değil")
         ca_path = certs.ca_cert_path_for(config.SSL_CERT_FILE)
         if not os.path.isfile(ca_path):
-            raise NotFoundError("Kök sertifika bulunamadı")
+            raise NotFoundError("Kök sertifika henüz oluşturulmamış")
         return ca_path
 
     def list_backups(self) -> list[dict]:
@@ -311,7 +356,7 @@ class SystemService:
                 try:
                     files = sorted(
                         (f for f in os.listdir(sync_dir) if BACKUP_NAME_RE.match(f)),
-                        key=db._backup_sort_key,
+                        key=db.backup_sort_key,
                         reverse=True,
                     )
                     synced_count = len(files)
@@ -323,13 +368,10 @@ class SystemService:
                             "size": st.st_size,
                             "created_at": datetime.fromtimestamp(st.st_mtime).strftime(FMT),
                         }
-                    probe = os.path.join(sync_dir, ".sayim_write_probe.tmp")
-                    with open(probe, "wb") as handle:
-                        handle.write(b"ok")
-                    os.remove(probe)
-                    dir_writable = True
-                except OSError as exc:
-                    error = str(exc)
+                    dir_writable = os.access(sync_dir, os.W_OK)
+                except OSError:
+                    logger.warning("Harici yedek klasörü okunamadı/yazılamadı: %s", sync_dir, exc_info=True)
+                    error = "Harici yedek klasörüne erişilemiyor"
             else:
                 error = "Klasör henüz mevcut değil (ilk yedekte oluşturulacak veya test edilebilir)"
 
@@ -345,27 +387,33 @@ class SystemService:
             "synced_count": synced_count,
             "latest_synced": latest_synced,
             "error": error,
-            "detected_drive_dirs": db.detect_google_drive_dirs(),
+            "detected_drive_dirs": _cached_drive_dirs(),
         }
 
     def test_backup_sync_dir(self, path_override: str | None = None) -> dict:
         """Belirtilen Google Drive / harici yedek klasörünün yazılabilirliğini test eder."""
         raw = config.BACKUP_SYNC_DIR if path_override is None else path_override
-        target = str(raw or "").strip()
-        if not target:
+        raw_str = str(raw or "").strip()
+        if not raw_str:
             raise ValidationError("Lütfen önce bir Google Drive / harici yedek klasör yolu girin")
-        if any(ch in target for ch in ("\r", "\n", "\x00")):
-            raise ValidationError("Klasör yolu geçersiz karakter içeriyor")
+        try:
+            target = config.validate_backup_sync_dir(raw_str)
+        except ValueError as exc:
+            raise ValidationError(str(exc))
 
-        abs_target = os.path.abspath(target)
-        probe = os.path.join(abs_target, ".sayim_sync_test.tmp")
+        abs_target = os.path.realpath(os.path.abspath(target))
+        drive, _ = os.path.splitdrive(abs_target)
+        if drive and not os.path.isdir(drive + os.sep):
+            raise ValidationError("Belirtilen sürücü veya kök dizin bulunamadı")
+        probe = os.path.join(abs_target, f".sayim_sync_test_{uuid.uuid4().hex[:8]}.tmp")
         try:
             os.makedirs(abs_target, exist_ok=True)
             with open(probe, "wb") as handle:
                 handle.write(b"sayim-backup-sync-test")
             os.remove(probe)
-        except OSError as exc:
-            raise ValidationError(f"Klasöre yazılamadı: {exc}")
+        except OSError:
+            logger.warning("Harici yedek klasörü testi başarısız: %s", abs_target, exc_info=True)
+            raise ValidationError("Klasöre yazılamadı; izinleri ve yolu kontrol edin")
 
         return {
             "path": abs_target,
@@ -375,10 +423,14 @@ class SystemService:
 
     def resolve_backup_path(self, filename: str) -> str:
         """İndirilecek yedek dosyasının güvenli tam yolunu döner."""
-        if not BACKUP_NAME_RE.match(filename):
+        if not BACKUP_NAME_RE.match(filename or ""):
             raise ValidationError("Geçersiz yedek dosya adı")
-        path = os.path.abspath(os.path.join(config.BACKUP_DIR, filename))
-        if not os.path.isfile(path):
+        backup_dir = os.path.realpath(os.path.abspath(config.BACKUP_DIR))
+        raw_path = os.path.join(backup_dir, filename)
+        if os.path.islink(raw_path):
+            raise ValidationError("Geçersiz yedek dosyası")
+        path = os.path.realpath(os.path.abspath(raw_path))
+        if os.path.commonpath([backup_dir, path]) != backup_dir or not os.path.isfile(path):
             raise NotFoundError("Yedek bulunamadı")
         return path
 
